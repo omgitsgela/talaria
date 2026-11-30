@@ -67,6 +67,14 @@ class FakeGateway extends GatewayClient {
   }
 
   @override
+  void respondErrorToServerRequest(Object id, int code, String message) {
+    replies.add({
+      'id': id,
+      'error': {'code': code, 'message': message},
+    });
+  }
+
+  @override
   Future<Map<String, dynamic>> request(String method,
       [Map<String, dynamic> params = const {}, int timeoutMs = 120000]) async {
     calls.putIfAbsent(method, () => []).add(params);
@@ -324,8 +332,14 @@ void main() {
     final store = fresh(gw);
     addTearDown(store.dispose);
 
-    // A GUI read is meaningless on a phone, but an unanswered request parks the
-    // agent until the gateway's own timeout, which looks like a hung turn.
+    // A GUI read is meaningless on a phone, and an unanswered request parks the
+    // agent until the gateway's own timeout, which looks like a hung turn. But
+    // the honest answer is a NOT_SHOWN_CODE decline, not an empty value: a phone
+    // replying `{'value': ''}` claims the buffer really WAS empty (or that a
+    // `preview.act` click landed), and the agent then acts on that. Declining
+    // keeps the request open for a Desktop window that does show the chat, and
+    // settles it at once when every attached client has declined
+    // (tui_gateway/server_requests.py, #119333).
     gw.pushRequest(serverRequestFromFrame(const <String, dynamic>{
       'id': 13,
       'method': 'window.read',
@@ -334,9 +348,34 @@ void main() {
     await Future<void>.delayed(Duration.zero);
 
     expect(gw.replies.single['id'], 13);
-    expect((gw.replies.single['result'] as Map)['value'], '');
+    expect((gw.replies.single['error'] as Map)['code'], 4404,
+        reason: 'NOT_SHOWN_CODE: the phone has no window surface to read');
+    expect(gw.replies.single['result'], isNull,
+        reason: 'an empty result here is a fabricated success');
     expect(store.pendingValueRequest, isNull);
     expect(store.pendingRequest, isNull);
+  });
+
+  test('a verb newer than this build still gets an immediate answer', () async {
+    final gw = FakeGateway();
+    final store = fresh(gw);
+    addTearDown(store.dispose);
+
+    // NOT_SHOWN_CODE makes a specific claim ("no window here shows this chat").
+    // For a verb this build simply does not know, the right reply is still the
+    // gateway's own "renderer skipped" value, so the agent is never parked.
+    gw.pushRequest(serverRequestFromFrame(const <String, dynamic>{
+      'id': 14,
+      'method': 'some.future_read',
+      'params': <String, dynamic>{},
+    })!);
+    await Future<void>.delayed(Duration.zero);
+
+    expect(gw.replies.single['id'], 14);
+    expect(gw.replies.single['error'], isNull);
+    // The shape follows the verb: a value-shaped prompt gets `value`, anything
+    // else gets `answer` (the gateway's own "renderer skipped" reply).
+    expect((gw.replies.single['result'] as Map)['answer'], '');
   });
 
   // ── 3. Is /yolo actually on? ─────────────────────────────────────

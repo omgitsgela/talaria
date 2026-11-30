@@ -116,6 +116,50 @@ class MessagePart {
   ToolActivity? tool;
 }
 
+/// An out-of-band notice the gateway pushes BY KEY
+/// (`tui_gateway/contracts/events.py::NotificationShowPayload`).
+///
+/// Fired for host-level facts the transcript never carries: the low-disk
+/// auto-prune question, a slow model build, a credits warning, a sticky sign-in
+/// link (`gateway/plugin_messages.py` re-publishes the SAME key on an edit and
+/// withdraws it with `notification.clear`). Replacing by key and withdrawing by
+/// key is the contract; stacking them leaves stale text permanently on screen.
+class GatewayNotice {
+  GatewayNotice({
+    required this.key,
+    required this.text,
+    this.level = 'info',
+    this.kind = 'sticky',
+    this.ttlMs,
+    this.detail = '',
+  });
+
+  final String key;
+  final String text;
+
+  /// info | warn | error | success
+  final String level;
+
+  /// sticky | ttl | agent
+  final String kind;
+
+  /// Self-expiry for `kind: ttl`; null means it stays until cleared.
+  final int? ttlMs;
+
+  /// The full text behind a short `text` (Desktop shows it in the toast body).
+  final String detail;
+}
+
+/// A billing scope step-up waiting on a human (`billing.step_up.verification`).
+/// Nothing else on a phone can unblock the parked flow, so the URL and code have
+/// to be readable somewhere.
+class BillingStepUp {
+  BillingStepUp({required this.userCode, required this.verificationUrl});
+
+  final String userCode;
+  final String verificationUrl;
+}
+
 class ChatMessage {
   ChatMessage({
     required this.role,

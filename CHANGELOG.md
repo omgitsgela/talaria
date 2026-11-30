@@ -1,3 +1,58 @@
+## 1.4.7
+
+### build 64
+Sign-in works again against the updated Hermes gateway. 652 tests green (25 new).
+
+- **Sign-in broke because the gateway moved, not because the app did.** A current
+  gateway routes session verbs through a canonical dispatcher that validates the
+  parameter names against a closed set and answers anything unexpected with
+  `4001 invalid_params` before the handler runs. The app's first call after the
+  handshake still sent `close_on_disconnect`, a key that is only legal on the
+  older sidecar contract - so the connection opened, the sign-in completed, and
+  then the very next RPC refused and tore the whole connect down. The key is gone
+  from all three places it was sent. Nothing is lost: keeping the connection
+  alive has always been the app's own foreground service, never that flag.
+- **The blank token field was a symptom, not the fault.** The credential was
+  never deleted - only a session the gateway itself rejects clears the vault, and
+  a parameter refusal is not that. What was missing was that the connection never
+  survived long enough to use it.
+- **Approvals, clarifies and Stop speak the canonical shape.** A prompt now
+  arrives carrying `prompt_id` and `execution_generation`, and must be answered
+  with exactly `{session_id, prompt_id, execution_generation, choice}` (or
+  `answer`): one extra key - including the older `request_id` - or a missing
+  generation is a refusal. Stop was dead for the same reason; the gateway fences
+  an interrupt by execution generation. The app now tracks the generation from
+  every snapshot, and when the gateway calls its value stale it re-reads one
+  snapshot and retries exactly once rather than retrying blindly. Older gateways
+  keep working: the app answers a prompt in whichever shape it was published.
+- **A prompt that parked while the phone was away comes back.** The canonical
+  gateway replays parked prompts in the resume snapshot's `prompts` list instead
+  of the older `pending_clarify` / `pending_approval` keys, and withdraws them
+  with `approval.cancelled`. Both are handled now, so a reconnect re-arms the
+  card instead of showing an idle conversation whose agent is actually waiting
+  out its timeout - and a card that can no longer be answered leaves the screen.
+- **Error banners name the real problem.** A refusal carries the offending field
+  names in its payload; they were being discarded, so the whole message read as
+  `invalid_params`.
+- **Desktop-only prompts are declined honestly.** The phone used to answer the
+  in-app preview, terminal and window reads, the tour and the theme cards with an
+  empty value - which tells the agent the buffer really was empty, or that a
+  click it asked for actually landed. It now sends the gateway's own "no window
+  here shows this chat" code: a Desktop window that does show the conversation
+  can still answer, and if none does the agent gets a real refusal at once
+  instead of waiting out a deadline.
+- **Six gateway events that were going unnoticed now reach the screen**: the
+  backend reclaiming a live session (the app stops treating its id as live and
+  says so), keyed host notices such as a low-disk warning or a slow model build
+  (replaced by key, withdrawn by key, never re-toasted for the same text), the
+  answers from `/background` and `/btw` side agents - which exist only in that
+  event - a billing sign-in code waiting on the user, and complete reasoning
+  blocks from providers that don't stream thinking.
+- **Two permanent guards so the next gateway update doesn't do this again.** A
+  test checks every outbound call's parameter names against a fixture generated
+  from the gateway's own contract registry, and fails on any verb it has never
+  seen. A second check does the same for the reply fields the app reads.
+
 ## 1.4.6
 
 ### build 63

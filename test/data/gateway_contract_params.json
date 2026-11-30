@@ -1,0 +1,443 @@
+{
+ "_generated_from": "hermes-agent",
+ "_note": "Generated from the Hermes gateway wire contracts (tui_gateway/contracts). Do not hand-edit.",
+ "methods": {
+  "approval.respond": {
+   "canonical": [
+    "choice",
+    "execution_generation",
+    "profile",
+    "prompt_id",
+    "session_id"
+   ],
+   "canonical_required": [
+    "choice",
+    "execution_generation",
+    "prompt_id",
+    "session_id"
+   ],
+   "legacy": [
+    "all",
+    "choice",
+    "profile",
+    "reason",
+    "request_id",
+    "session_id"
+   ]
+  },
+  "clarify.respond": {
+   "canonical": [
+    "answer",
+    "execution_generation",
+    "prompt_id",
+    "session_id"
+   ],
+   "canonical_required": [
+    "answer",
+    "execution_generation",
+    "prompt_id",
+    "session_id"
+   ],
+   "legacy": null
+  },
+  "client.capabilities": {
+   "canonical": null,
+   "legacy": [
+    "client",
+    "desktop_local",
+    "server_requests"
+   ]
+  },
+  "complete.slash": {
+   "canonical": null,
+   "legacy": [
+    "profile",
+    "session_id",
+    "text"
+   ]
+  },
+  "config.get": {
+   "canonical": [
+    "cwd",
+    "key",
+    "profile",
+    "session_id"
+   ],
+   "canonical_required": [
+    "key"
+   ],
+   "legacy": [
+    "cwd",
+    "key",
+    "profile",
+    "session_id"
+   ]
+  },
+  "config.set": {
+   "canonical": [
+    "confirm_expensive_model",
+    "key",
+    "profile",
+    "scope",
+    "session_id",
+    "value"
+   ],
+   "canonical_required": [
+    "key"
+   ],
+   "legacy": [
+    "confirm_expensive_model",
+    "key",
+    "profile",
+    "scope",
+    "session_id",
+    "value"
+   ]
+  },
+  "gateway.ping": {
+   "_unknown_to_gateway": true,
+   "canonical": null,
+   "legacy": null
+  },
+  "image.attach_bytes": {
+   "canonical": [
+    "content_base64",
+    "data",
+    "ext",
+    "filename",
+    "profile",
+    "session_id"
+   ],
+   "canonical_required": [
+    "session_id"
+   ],
+   "legacy": [
+    "content_base64",
+    "data",
+    "ext",
+    "filename",
+    "profile",
+    "session_id"
+   ]
+  },
+  "image.detach": {
+   "canonical": null,
+   "legacy": [
+    "path",
+    "profile",
+    "session_id"
+   ]
+  },
+  "profiles.list": {
+   "canonical": [
+    "include_sessions",
+    "profile"
+   ],
+   "canonical_required": [],
+   "legacy": [
+    "include_sessions",
+    "profile"
+   ]
+  },
+  "prompt.submit": {
+   "canonical": [
+    "api_text",
+    "attachments",
+    "clarify_batch",
+    "display_kind",
+    "finite",
+    "input_id",
+    "interrupted",
+    "model_override",
+    "profile",
+    "queued",
+    "session_id",
+    "submission_id",
+    "surface",
+    "text",
+    "title_preview",
+    "turn_author",
+    "unattended",
+    "voice_context",
+    "voice_turn"
+   ],
+   "canonical_required": [
+    "session_id",
+    "text"
+   ],
+   "legacy": [
+    "confirm_deep_truncate",
+    "confirm_empty_truncate",
+    "confirm_truncate",
+    "display_kind",
+    "hosted_images",
+    "hosted_task",
+    "hosted_terminal_callback",
+    "interrupted",
+    "profile",
+    "queued",
+    "rebind_survivor_row_ids",
+    "session_id",
+    "surface",
+    "text",
+    "title_preview",
+    "truncate_before_message_id",
+    "truncate_before_row_id",
+    "truncate_before_user_ordinal",
+    "turn_author",
+    "voice_context",
+    "voice_turn"
+   ]
+  },
+  "session.active_list": {
+   "canonical": null,
+   "legacy": [
+    "current_session_id",
+    "profile"
+   ]
+  },
+  "session.close": {
+   "canonical": null,
+   "legacy": [
+    "profile",
+    "session_id"
+   ]
+  },
+  "session.compress": {
+   "canonical": null,
+   "legacy": [
+    "focus_topic",
+    "profile",
+    "session_id"
+   ]
+  },
+  "session.context_breakdown": {
+   "canonical": null,
+   "legacy": [
+    "profile",
+    "session_id"
+   ]
+  },
+  "session.create": {
+   "canonical": [
+    "accept_hooks",
+    "api_key",
+    "base_url",
+    "checkpoints",
+    "client",
+    "client_env",
+    "cwd",
+    "cwd_explicit",
+    "editor",
+    "follow_profile_config",
+    "hidden",
+    "ignore_rules",
+    "ignore_user_config",
+    "max_turns",
+    "model",
+    "pass_session_id",
+    "profile",
+    "provider",
+    "reasoning",
+    "request_id",
+    "row_cwd",
+    "run_budget",
+    "safe_mode",
+    "service_tier",
+    "skills",
+    "source",
+    "title",
+    "toolsets",
+    "verbose",
+    "yolo"
+   ],
+   "canonical_required": [],
+   "legacy": [
+    "close_on_disconnect",
+    "cols",
+    "cwd",
+    "cwd_explicit",
+    "fast",
+    "follow_profile_config",
+    "hidden",
+    "idempotency_key",
+    "messages",
+    "model",
+    "parent_session_id",
+    "profile",
+    "provider",
+    "reasoning_effort",
+    "room_plumbing",
+    "service_tier",
+    "source",
+    "title"
+   ]
+  },
+  "session.delete": {
+   "canonical": null,
+   "legacy": [
+    "profile",
+    "session_id"
+   ]
+  },
+  "session.events.since": {
+   "canonical": [
+    "last_seen",
+    "last_sequence",
+    "profile",
+    "replay_epoch",
+    "session_id"
+   ],
+   "canonical_required": [
+    "session_id"
+   ],
+   "legacy": [
+    "last_seen",
+    "profile",
+    "replay_epoch",
+    "session_id"
+   ]
+  },
+  "session.history": {
+   "canonical": null,
+   "legacy": [
+    "profile",
+    "session_id"
+   ]
+  },
+  "session.interrupt": {
+   "canonical": [
+    "execution_generation",
+    "profile",
+    "session_id"
+   ],
+   "canonical_required": [
+    "execution_generation",
+    "session_id"
+   ],
+   "legacy": [
+    "expected_hosted_task_id",
+    "profile",
+    "resume",
+    "session_id"
+   ]
+  },
+  "session.list": {
+   "canonical": [
+    "cursor",
+    "include_hidden",
+    "limit",
+    "picker",
+    "profile",
+    "query",
+    "scope",
+    "title",
+    "workspace"
+   ],
+   "canonical_required": [],
+   "legacy": [
+    "include_hidden",
+    "limit",
+    "profile",
+    "title"
+   ]
+  },
+  "session.resume": {
+   "canonical": [
+    "api_key",
+    "cols",
+    "defer_history",
+    "display_projection",
+    "editor",
+    "latest",
+    "omit_messages",
+    "profile",
+    "session_id",
+    "source",
+    "title",
+    "workspace"
+   ],
+   "canonical_required": [],
+   "legacy": [
+    "close_on_disconnect",
+    "cols",
+    "defer_history",
+    "eager_build",
+    "inline_images",
+    "lazy",
+    "omit_messages",
+    "profile",
+    "session_id",
+    "source"
+   ]
+  },
+  "session.set_hidden": {
+   "canonical": null,
+   "legacy": [
+    "hidden",
+    "profile",
+    "session_id"
+   ]
+  },
+  "session.title": {
+   "canonical": null,
+   "legacy": [
+    "profile",
+    "session_id",
+    "title"
+   ]
+  },
+  "session.usage": {
+   "canonical": null,
+   "legacy": [
+    "profile",
+    "session_id"
+   ]
+  },
+  "session.workspace.move": {
+   "canonical": null,
+   "legacy": [
+    "cwd",
+    "profile",
+    "session_key"
+   ]
+  },
+  "slash.exec": {
+   "canonical": null,
+   "legacy": [
+    "command",
+    "profile",
+    "session_id"
+   ]
+  },
+  "subscription.preview": {
+   "canonical": null,
+   "legacy": [
+    "profile",
+    "subscription_type_id"
+   ]
+  },
+  "system.battery": {
+   "canonical": null,
+   "legacy": [
+    "profile"
+   ]
+  },
+  "verification.status": {
+   "canonical": null,
+   "legacy": [
+    "cwd",
+    "profile",
+    "session_id",
+    "session_key"
+   ]
+  },
+  "voice.toggle": {
+   "canonical": null,
+   "legacy": [
+    "action",
+    "profile"
+   ]
+  }
+ }
+}

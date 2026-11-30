@@ -35,6 +35,27 @@ class GatewayEvent {
 
   String get text => (payload['text'] ?? '') as String;
   String get name => (payload['name'] ?? '') as String;
+
+  /// The id of a pending approval/clarify prompt.
+  ///
+  /// A canonical gateway names it `prompt_id`
+  /// (`gateway/session_pending_controls.py::register` publishes
+  /// `{kind, prompt_id, execution_generation, ...}`); a pre-canonical sidecar
+  /// gateway names the same thing `request_id`. Read both so one card shape
+  /// serves either backend, and answer with the name THAT gateway declared
+  /// (see `ChatStore._respondParams`).
+  String get promptId =>
+      (payload['prompt_id'] ?? payload['request_id'] ?? '').toString();
+
+  /// True when the prompt came from a canonical gateway, i.e. the answer must
+  /// carry `prompt_id` + `execution_generation` and nothing else.
+  bool get isCanonicalPrompt => payload['prompt_id'] is String;
+
+  /// The execution generation a control verb must be fenced with.
+  int? get executionGeneration {
+    final raw = payload['execution_generation'];
+    return raw is num ? raw.toInt() : null;
+  }
 }
 
 class GatewayError implements Exception {
@@ -42,8 +63,37 @@ class GatewayError implements Exception {
   final String message;
   final int? code;
   final Object? data;
+
+  /// Why the gateway refused, in its own words.
+  ///
+  /// A canonical gateway names the EXACT param key its closed contract refused
+  /// (`data.fields`) and the domain reason for a handler refusal
+  /// (`data.reason`, e.g. `stale_generation`). Dropping that turned a one-line
+  /// diagnosis into "invalid_params" with no way to tell which of dozens of
+  /// calls was meant.
+  String get serverDetail {
+    final d = data;
+    if (d is! Map) return '';
+    final parts = <String>[];
+    final fields = d['fields'];
+    if (fields is List && fields.isNotEmpty) {
+      parts.add(fields.map((e) => e.toString()).join(', '));
+    }
+    final reason = d['reason'];
+    if (reason is String && reason.isNotEmpty && reason != message) {
+      parts.add(reason);
+    }
+    final detail = d['detail'];
+    if (detail is String && detail.isNotEmpty) parts.add(detail);
+    return parts.join(' — ');
+  }
+
   @override
-  String toString() => 'GatewayError(${code ?? '-'}): $message';
+  String toString() {
+    final detail = serverDetail;
+    return 'GatewayError(${code ?? '-'}): $message'
+        '${detail.isEmpty ? '' : ' [$detail]'}';
+  }
 }
 
 /// A dial rejected by the gateway's auth gate, carrying what the server said.
@@ -242,6 +292,31 @@ class GatewayClient {
     if (ch == null) return;
     try {
       ch.sink.add(jsonEncode({'jsonrpc': '2.0', 'id': id, 'result': result}));
+    } catch (_) {
+      // The socket is gone; the gateway's own timeout resolves it.
+    }
+  }
+
+  /// `tui_gateway/server_requests.py::NOT_SHOWN_CODE`: the answer a client gives
+  /// when no surface of THIS client can serve the request. A decline is not a
+  /// failure — the gateway keeps waiting for the window that does show the chat,
+  /// and when every attached answering client has declined it resolves at once
+  /// with its own honest refusal instead of making the agent wait out the
+  /// deadline (#119333).
+  static const notShownCode = 4404;
+
+  /// Refuse a [ServerRequest] with an error frame. Used for the desktop-only
+  /// verbs this app has no renderer for; answering one with an empty value
+  /// would be a fabricated success the agent then acts on.
+  void respondErrorToServerRequest(Object id, int code, String message) {
+    final ch = _channel;
+    if (ch == null) return;
+    try {
+      ch.sink.add(jsonEncode({
+        'jsonrpc': '2.0',
+        'id': id,
+        'error': {'code': code, 'message': message},
+      }));
     } catch (_) {
       // The socket is gone; the gateway's own timeout resolves it.
     }

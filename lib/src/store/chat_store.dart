@@ -148,6 +148,25 @@ class ChatStore extends ChangeNotifier {
   /// Test seam: the runtime id currently trusted as live, if any.
   String? get verifiedLiveSessionIdForTest => _verifiedLiveSessionId;
 
+  /// The execution generation the gateway last reported for the live session.
+  ///
+  /// A canonical gateway fences every control verb against it:
+  /// `session_authority.py::interrupt` raises `stale_generation` unless the
+  /// generation in the params matches the live running handle exactly, so a
+  /// bare `{session_id}` Stop is refused outright. Snapshots
+  /// (`session.create` / `session.resume`) and published prompts both carry it;
+  /// the app tracks it here and refreshes it from a snapshot when the gateway
+  /// calls a value stale.
+  int? _execGen;
+
+  /// Test seam: the generation the next control verb would send.
+  int? get executionGenerationForTest => _execGen;
+
+  void _noteExecutionGeneration(Map<String, dynamic> res) {
+    final raw = res['execution_generation'];
+    if (raw is num) _execGen = raw.toInt();
+  }
+
   /// True while the transcript of the active conversation is genuinely in
   /// flight and nothing is on screen yet: a resume is running, or a
   /// `session.history` read is.
@@ -266,6 +285,90 @@ class ChatStore extends ChangeNotifier {
 
   String _statusLine = '';
   String get statusLine => _statusLine;
+
+  // Keyed out-of-band notices from the gateway (`notification.show` /
+  // `notification.clear`). The status line is this app's surface for them:
+  // there is no desktop toast/pane, and a fact like "disk almost full" or "the
+  // model build is slow" is otherwise completely invisible on a phone.
+  final Map<String, GatewayNotice> _gatewayNotices = {};
+  final Map<String, Timer> _noticeTimers = {};
+
+  /// Notice text already surfaced as a SnackBar, by key: the gateway re-sends
+  /// the same key as an edit, and every re-send must not produce another toast.
+  final Map<String, String> _snackedText = {};
+
+  /// Which notice, if any, currently owns [_statusLine]. Needed so a clear
+  /// removes the right line and never erases something else that is live.
+  String? _noticeOnScreenKey;
+  List<GatewayNotice> get notifications =>
+      List.unmodifiable(_gatewayNotices.values);
+
+  /// A billing scope step-up parked on a human action. The device-flow URL and
+  /// code arrive ONLY as an event, so a client that ignores them leaves the
+  /// flow hanging with no explanation.
+  BillingStepUp? _billingStepUp;
+  BillingStepUp? get billingStepUp => _billingStepUp;
+
+  /// Show — or REPLACE, same key — a gateway notice.
+  void _showNotice(GatewayNotice notice) {
+    final seen = _snackedText[notice.key];
+    _gatewayNotices[notice.key] = notice;
+    _noticeTimers.remove(notice.key)?.cancel();
+    final ttl = notice.ttlMs;
+    if (ttl != null && ttl > 0) {
+      _noticeTimers[notice.key] = Timer(Duration(milliseconds: ttl), () {
+        if (_disposed || !_gatewayNotices.containsKey(notice.key)) return;
+        _gatewayNotices.remove(notice.key);
+        if (_noticeOnScreenKey == notice.key) _retireNoticeFromLine();
+        notifyListeners();
+      });
+    }
+    // The visible surface on a phone is the store's notices stream (a SnackBar;
+    // the transcript's gray status pill was removed precisely because it hoarded
+    // agent chatter, so writing `_statusLine` alone would be invisible here).
+    // One snack per distinct fact: the gateway re-publishes the SAME key as an
+    // edit, and snacking every re-publish would fire on every progress tick.
+    if (seen != notice.text && !_notices.isClosed) _notices.add(notice.text);
+    _snackedText[notice.key] = notice.text;
+    // Internal state only (the roster delete path reads it). A prompt the user
+    // still owes an answer outranks an informational line.
+    final parked = _pendingRequest != null &&
+        _statusLine == 'Waiting for your input…';
+    if (!parked) {
+      _statusLine = notice.text;
+      _noticeOnScreenKey = notice.key;
+    }
+    if (notice.level == 'warn' || notice.level == 'error') {
+      _pushNotification(
+        title: notice.level == 'error' ? 'Gateway problem' : 'Gateway notice',
+        body: notice.detail.trim().isEmpty ? notice.text : notice.detail.trim(),
+        tag: 'notice-${notice.key}',
+      );
+    }
+  }
+
+  void _clearNotice(String key) {
+    if (key.isEmpty) return;
+    _gatewayNotices.remove(key);
+    _noticeTimers.remove(key)?.cancel();
+    _snackedText.remove(key);
+    if (_noticeOnScreenKey == key) _retireNoticeFromLine();
+  }
+
+  /// Drop the notice line and fall back to whatever else is genuinely live.
+  void _retireNoticeFromLine() {
+    _noticeOnScreenKey = null;
+    if (_pendingRequest != null) {
+      _statusLine = 'Waiting for your input…';
+      return;
+    }
+    GatewayNotice? next;
+    for (final n in _gatewayNotices.values) {
+      next = n;
+    }
+    _statusLine = next?.text ?? '';
+    _noticeOnScreenKey = next?.key;
+  }
 
   /// True while the gateway is rewriting this session's history for a
   /// compression request. Armed when a request is accepted (or when the
@@ -1151,8 +1254,16 @@ class ChatStore extends ChangeNotifier {
       // backgrounded socket reconnected. Past sessions remain one tap
       // away in the Sessions sheet.
       await loadSessions();
-      final res = await _client.request(
-          'session.create', {'close_on_disconnect': false, 'hidden': false});
+      // A canonical gateway enforces a CLOSED param set on this verb
+      // (`tui_gateway/contracts/canonical_sessions.py`) and answers an unknown
+      // key with `4001 invalid_params` before the handler runs.
+      // `close_on_disconnect` is legal only on the older sidecar contract
+      // (`contracts/sessions.py`), so sending it aborts the entire connect on a
+      // current gateway — that is what broke sign-in for every user in Nov 2026
+      // while Desktop kept working. The app's keep-alive is its own foreground
+      // service, never this flag, so there is nothing to lose by dropping it.
+      final res = await _client.request('session.create', {'hidden': false});
+      _noteExecutionGeneration(res);
       final sid = res['session_id'] as String? ?? '';
       if (sid.isEmpty) {
         // Gateway returned no id (e.g. transient); fall back to a local
@@ -1621,14 +1732,48 @@ class ChatStore extends ChangeNotifier {
         }
         return;
       default:
-        // A prompt this client cannot serve (GUI reads, previews, tours).
-        // Answer immediately so the agent is not parked until the timeout:
-        // an empty value is the gateway's own "renderer skipped" answer.
+        // A prompt this client cannot serve. Two different honest answers, and
+        // the difference matters:
+        //
+        //  * Window-owned verbs (`tui_gateway/server_requests.py`: the preview,
+        //    the in-app terminal, the native window, the tour, the theme cards,
+        //    the setup beat) belong to the RENDERER that shows the chat. A phone
+        //    has none of those surfaces. Answering one with an empty value is a
+        //    FABRICATED success - the agent reads `{'value': ''}` as "the
+        //    preview buffer really is empty" or "`preview.act` clicked
+        //    something", and then reasons or acts on a thing that never
+        //    happened. Decline with NOT_SHOWN_CODE instead: the gateway keeps
+        //    the request open for a Desktop window that does show the chat, and
+        //    when every attached answering client has declined it resolves
+        //    immediately with its own honest refusal (#119333).
+        //  * Anything else (a verb newer than this build): answer at once with
+        //    the gateway's own "renderer skipped" shape so the agent is never
+        //    parked until the timeout.
+        if (_windowOwnedVerbs.contains(req.method)) {
+          _client.respondErrorToServerRequest(req.id, GatewayClient.notShownCode,
+              'This client has no preview, terminal, window or theme surface.');
+          return;
+        }
         _client.respondToServerRequest(
             req.id, req.wantsValue ? {'value': ''} : {'answer': ''});
         return;
     }
   }
+
+  /// Server->client requests this app can never serve, taken from the gateway's
+  /// own registry (`tui_gateway/contracts/server_requests.py`): every entry the
+  /// phone has no UI for. Deliberately NOT here: approval, clarify, sudo, secret
+  /// and the three vault prompts, which this app answers.
+  static const Set<String> _windowOwnedVerbs = {
+    'setup_beat',
+    'terminal.read',
+    'preview.read',
+    'preview.act',
+    'window.read',
+    'tour',
+    'theme.apply',
+    'theme.pick',
+  };
 
   /// Answer a sudo or secret prompt. The value goes straight back to the
   /// gateway's waiting callback and is never stored or shown again. Queued:
@@ -1743,6 +1888,10 @@ class ChatStore extends ChangeNotifier {
         break;
       case 'thinking.delta':
       case 'reasoning.delta':
+      case 'reasoning.available':
+        // `reasoning.available` is the whole block for providers that do not
+        // stream thinking (`tool_progress._progress_reasoning`): without it
+        // their reasoning is invisible even though the display toggle is on.
         if (isActive) {
           final m = _ensureAssistantTail();
           m.appendReasoning(ev.text);
@@ -1875,9 +2024,11 @@ class ChatStore extends ChangeNotifier {
         // on screen forever, because a reply is rejected as "no pending clarify
         // request" and every resume re-armed the card.
         {
-          final expiring = (ev.payload['request_id'] ?? '').toString();
-          final current =
-              (_pendingRequest?.payload['request_id'] ?? '').toString();
+          // `prompt_id` on a canonical gateway, `request_id` on a sidecar: read
+          // whichever the prompt was published with, or the retirement never
+          // matches and the card is unanswerable AND unclosable.
+          final expiring = ev.promptId;
+          final current = _pendingRequest?.promptId ?? '';
           final sameSid = sid == null || sid == _activeSessionId;
           if (expiring.isNotEmpty && current.isNotEmpty) {
             if (expiring == current) {
@@ -1889,6 +2040,30 @@ class ChatStore extends ChangeNotifier {
             _pendingRequest = null;
             _pendingCardRequestId = null;
             _clarifyAnswers.clear();
+          }
+        }
+        break;
+      case 'approval.cancelled':
+        // A canonical gateway withdraws a parked prompt this way
+        // (`tui_gateway/session_lifecycle.py` broadcasts
+        // `{request_ids, cancelled_count, reason}` — the ids ARE the prompts'
+        // `prompt_id`s). A cancel naming a different prompt must leave this
+        // card alone; one naming no prompt at all means this session's went.
+        {
+          final raw = ev.payload['request_ids'];
+          final ids = raw is List
+              ? raw.map((e) => e.toString()).toSet()
+              : const <String>{};
+          final current = _pendingRequest?.promptId ?? '';
+          final sameSid = sid == null || sid == _activeSessionId;
+          final matches = ids.isEmpty
+              ? sameSid
+              : (current.isNotEmpty && ids.contains(current));
+          if (matches && _pendingRequest != null) {
+            _pendingRequest = null;
+            _pendingCardRequestId = null;
+            _clarifyAnswers.clear();
+            if (_statusLine == 'Waiting for your input…') _statusLine = '';
           }
         }
         break;
@@ -1944,6 +2119,105 @@ class ChatStore extends ChangeNotifier {
         // skipped: its deltas already arrive live, and a mid-stream
         // re-hydrate would clobber the optimistic bubble.
         _onSessionsChanged();
+        break;
+      case 'notification.show':
+        // Global (no session id): host-level facts the transcript never
+        // carries. `gateway/plugin_messages.py` re-publishes the same key on an
+        // edit, so this must REPLACE by key rather than stack.
+        {
+          final text = (ev.payload['text'] ?? ev.text).toString().trim();
+          if (text.isNotEmpty) {
+            final ttl = ev.payload['ttl_ms'];
+            _showNotice(GatewayNotice(
+              key: (ev.payload['key'] ?? ev.payload['id'] ?? 'notice').toString(),
+              text: text,
+              level: (ev.payload['level'] ?? 'info').toString(),
+              kind: (ev.payload['kind'] ?? 'sticky').toString(),
+              ttlMs: ttl is num ? ttl.toInt() : null,
+              detail: (ev.payload['detail'] ?? '').toString(),
+            ));
+          }
+        }
+        break;
+      case 'notification.clear':
+        _clearNotice((ev.payload['key'] ?? '').toString());
+        break;
+      case 'session.reclaimed':
+        // `session_lifecycle._announce_session_reclaimed`: the backend dropped
+        // the LIVE session out from under its clients (idle_timeout /
+        // lru_evict / ws_orphan_reap). The stored conversation survives; the
+        // runtime id does not. Same rule as a dropped socket: an id the gateway
+        // has detached is no longer evidence of a live session, so the next
+        // send must take the resume/re-create path instead of naming a corpse.
+        {
+          final reclaimed = (ev.payload['session_id'] ?? '').toString();
+          final stored = (ev.payload['stored_session_id'] ?? '').toString();
+          final reason = (ev.payload['reason'] ?? '').toString();
+          final mine = (sid != null && sid == _activeSessionId) ||
+              (reclaimed.isNotEmpty && reclaimed == _activeSessionId) ||
+              (stored.isNotEmpty && stored == _activeStoredSessionId);
+          if (mine) {
+            _verifiedLiveSessionId = null;
+            _noticeOnScreenKey = null;
+            // `_fail` is the user-facing path (status state + a SnackBar): a
+            // conversation that stops responding because the backend reclaimed
+            // it must not look like the phone froze.
+            _fail('The gateway released this session'
+                '${reason.isEmpty ? '' : ' ($reason)'}; it resumes when you '
+                'send again.');
+            unawaited(loadSessions());
+          }
+        }
+        break;
+      case 'billing.step_up.verification':
+        // A billing scope step-up parks until a human opens the device-flow
+        // URL. The URL and code arrive ONLY here (the RPC's stdout is the TUI's
+        // pipe), so ignoring this event means a silently stuck request.
+        {
+          final url = (ev.payload['verification_url'] ?? '').toString().trim();
+          final code = (ev.payload['user_code'] ?? '').toString().trim();
+          if (url.isNotEmpty || code.isNotEmpty) {
+            _billingStepUp =
+                BillingStepUp(userCode: code, verificationUrl: url);
+            _showNotice(GatewayNotice(
+              key: 'billing-step-up',
+              text: 'Billing sign-in: enter $code at $url',
+              level: 'warn',
+              kind: 'sticky',
+              detail: 'Open $url and enter code $code to continue.',
+            ));
+          }
+        }
+        break;
+      case 'background.complete':
+      case 'btw.complete':
+        // `gateway/session_tui_side.py`: a /background or /btw side agent's
+        // answer reaches clients ONLY as this event — it never becomes session
+        // history. Faking a transcript row is worse than not doing it: the next
+        // history pull would delete it and it would read as a phantom message
+        // that came and went. The honest surface is a notice plus a push.
+        {
+          final text = (ev.payload['text'] ?? ev.text).toString().trim();
+          final task = (ev.payload['task_id'] ?? '').toString();
+          if (text.isNotEmpty) {
+            final question = (ev.payload['question'] ?? '').toString();
+            _showNotice(GatewayNotice(
+              key: 'side-${task.isEmpty ? ev.type : task}',
+              text: text.split('\n').first,
+              level: 'info',
+              kind: 'sticky',
+              detail: question.trim().isEmpty ? text : '? ${question.trim()}\n$text',
+            ));
+            _pushNotification(
+              title: ev.type == 'btw.complete'
+                  ? 'Side question answered'
+                  : 'Background task finished',
+              body: text,
+              tag: 'side-${task.isEmpty ? ev.type : task}',
+              sessionId: sid ?? _activeSessionId,
+            );
+          }
+        }
         break;
       case 'error':
         if (isActive) {
@@ -2469,6 +2743,7 @@ class ChatStore extends ChangeNotifier {
       final sid = res['session_id'];
       if (sid is! String || sid.isEmpty)
         throw GatewayError('Resume returned no live session ID');
+      _noteExecutionGeneration(res);
       _activeSessionId = sid;
       _verifiedLiveSessionId = sid;
       _activeStoredSessionId =
@@ -2520,6 +2795,11 @@ class ChatStore extends ChangeNotifier {
         final freshIds = <String>{
           for (final entry in (openReqs is List ? openReqs : const <Object>[]))
             if (entry is Map) entry['id'].toString(),
+          // A canonical gateway parks prompts in `prompts`, not in
+          // `open_requests`; a card keyed only by that second list would be
+          // retired here and the agent would sit unanswered until timeout.
+          for (final prompt in canonicalSnapshotPrompts(res))
+            prompt['prompt_id']?.toString() ?? '',
         };
         _pendingValueRequests.removeWhere((r) =>
             (r.sessionId == null || r.sessionId == _activeSessionId) &&
@@ -2562,6 +2842,20 @@ class ChatStore extends ChangeNotifier {
       }
     }
     return established;
+  }
+
+  /// Prompts a canonical snapshot replays as parked on the user
+  /// (`CanonicalSnapshot.prompts`: `{kind, prompt_id, execution_generation,
+  /// choices, command | question, ...}`). Empty on a sidecar gateway, which
+  /// sends `pending_clarify` / `pending_approval` instead.
+  static List<Map<String, dynamic>> canonicalSnapshotPrompts(
+      Map<String, dynamic> res) {
+    final raw = res['prompts'];
+    if (raw is! List) return const [];
+    return [
+      for (final p in raw)
+        if (p is Map && p['prompt_id'] is String) Map<String, dynamic>.from(p),
+    ];
   }
 
   void _hydrateFromResume(Map<String, dynamic> res) {
@@ -2664,7 +2958,32 @@ class ChatStore extends ChangeNotifier {
     final pendingClarify = res['pending_clarify'];
     final pendingApproval = res['pending_approval'];
     final sid = _activeSessionId ?? '';
-    if (pendingClarify is Map<String, dynamic>) {
+    // A canonical gateway replays the same thing differently: the parked prompt
+    // is in `prompts` (`CanonicalSnapshot.prompts` — {kind, prompt_id,
+    // execution_generation, choices, command | question, ...}), not in the
+    // sidecar's `pending_clarify` / `pending_approval` keys. Arm the card from
+    // whichever the gateway actually sent.
+    final canonicalPrompts = canonicalSnapshotPrompts(res);
+    if (canonicalPrompts.isNotEmpty) {
+      final prompt = canonicalPrompts.first;
+      _pendingRequest = GatewayEvent(
+        type: prompt['kind'] == 'clarify'
+            ? 'clarify.request'
+            : 'approval.request',
+        sessionId: sid,
+        payload: prompt,
+      );
+      // A canonical prompt is retired by its `prompt_id` through
+      // `approval.cancelled`, never by a server-request transport id.
+      _pendingCardRequestId = null;
+      _clarifyAnswers.clear();
+      _statusLine = 'Waiting for your input…';
+      _pushNotification(
+        title: 'Hermes needs input',
+        body: _requestSummary(_pendingRequest!),
+        tag: 'req-resume-canonical-${prompt['prompt_id'] ?? sid}',
+      );
+    } else if (pendingClarify is Map<String, dynamic>) {
       _pendingRequest =
           GatewayEvent(type: 'clarify.request', sessionId: sid, payload: pendingClarify);
       // A batch clarify replays the answers already locked, so a reconnecting
@@ -2699,12 +3018,17 @@ class ChatStore extends ChangeNotifier {
     final generation = ++_selection;
     ++_attachGen;
     try {
-      final res = await _client.request(
-          'session.create', {'close_on_disconnect': false, 'hidden': false});
+      // Same closed-set rule as connect(): `close_on_disconnect` is legal only
+      // on the older sidecar contract, while a canonical gateway refuses an
+      // unknown key with 4001 before the handler runs. Sending it is what killed
+      // "New conversation" for every phone user when the gateway moved to the
+      // canonical dispatcher in Nov 2026.
+      final res = await _client.request('session.create', {'hidden': false});
       // A late/late-cancelled create must not clobber a newer user
       // selection (e.g. a resume that started while this create was
       // in flight).
       if (_disposed || generation != _selection) return;
+      _noteExecutionGeneration(res);
       final sid = res['session_id'] as String?;
       if (sid == null || sid.isEmpty) {
         throw GatewayError('session.create returned no session ID');
@@ -3290,11 +3614,38 @@ class ChatStore extends ChangeNotifier {
     _interrupting = true;
     _notify();
     var ok = false;
+    // The authority fences a Stop by execution generation:
+    // `session_authority.py::interrupt` raises `stale_generation` unless the
+    // param matches the live handle exactly, so a bare `{session_id}` interrupt
+    // is refused outright. Send the generation the last snapshot reported; if
+    // the gateway calls that value stale, the ONE honest repair is to re-read a
+    // snapshot and retry with what it says now — never retry blindly.
+    Future<void> attempt(int? generation) => _client.request(
+        'session.interrupt', {
+          'session_id': _activeSessionId ?? sid,
+          if (generation != null) 'execution_generation': generation,
+        });
     try {
-      await _client.request('session.interrupt', {'session_id': sid});
+      await attempt(_execGen);
       ok = true;
-    } catch (_) {
-      ok = false;
+    } catch (e) {
+      final data = e is GatewayError ? e.data : null;
+      final stale = e is GatewayError &&
+          (e.message == 'stale_generation' ||
+              (data is Map && data['reason'] == 'stale_generation'));
+      if (!stale || _disposed) {
+        ok = false;
+      } else {
+        try {
+          // Silent: this is plumbing to recover a fenced verb, not a user
+          // navigation, and it must not yank the reader's scroll position.
+          await resumeSession(_activeStoredSessionId ?? sid, silent: true);
+          await attempt(_execGen);
+          ok = true;
+        } catch (_) {
+          ok = false;
+        }
+      }
     }
     _interrupting = false;
     _notify();
@@ -3735,8 +4086,10 @@ class ChatStore extends ChangeNotifier {
     // session.create cannot overwrite a newer user selection (resume/create)
     // or repoint the store after it has been disposed.
     final generation = _selection;
-    final res = await _client.request(
-        'session.create', {'close_on_disconnect': false, 'hidden': false});
+    // `hidden` only: a canonical gateway enforces a closed param set here and
+    // answers an unknown key with 4001 invalid_params. See connect() for the
+    // full note on the Nov 2026 breakage.
+    final res = await _client.request('session.create', {'hidden': false});
     final sid = res['session_id'] as String? ?? '';
     if (_disposed) return sid;
     if (generation != _selection) {
@@ -3745,6 +4098,7 @@ class ChatStore extends ChangeNotifier {
       // now orphaned; callers treat a stale create as a failed attach.
       return null;
     }
+    _noteExecutionGeneration(res);
     _activeSessionId = sid;
     _verifiedLiveSessionId = sid;
     return sid;
@@ -4067,14 +4421,27 @@ class ChatStore extends ChangeNotifier {
 
   /// Answer the pending clarify / approval request.
   ///
-  /// Gateway contract (verified in `tui_gateway`, `_respond` + `_clarify_block`):
+  /// Gateway contract, which has TWO shapes depending on the backend:
+  ///
+  /// A canonical gateway (`gateway/session_controls.py`) compares
+  /// `set(params)` EXACTLY:
+  ///
+  ///   * `approval.respond {session_id, execution_generation, prompt_id, choice}`
+  ///   * `clarify.respond  {session_id, execution_generation, prompt_id, answer}`
+  ///
+  /// One extra key — including the legacy `request_id` — or a missing
+  /// generation answers `4001 invalid_params` before the handler runs, and the
+  /// answer is `PromptResponseResult {status, prompt_id}` (no `remaining`).
+  ///
+  /// An older sidecar gateway (`tui_gateway/methods_prompt.py`) resolves by
+  /// `request_id` and supports the batch form:
   ///
   ///   * `clarify.respond {request_id, answer}`                single question
   ///   * `clarify.respond {request_id, question_id, answer}`    one batch question
   ///   * `clarify.respond {request_id}`                         cancel a batch
   ///   * `approval.respond {session_id, request_id, choice}`    once|session|always|deny
   ///
-  /// `request_id` is MANDATORY. The previous implementation sent only
+  /// The id is MANDATORY either way. The previous implementation sent only
   /// `session_id`, so every reply was rejected with 4009 "no pending clarify
   /// request", the card was re-armed by the catch, and the prompt sat on screen
   /// forever (and came back on every resume). It was visible as a card whose
@@ -4087,13 +4454,17 @@ class ChatStore extends ChangeNotifier {
   }) async {
     final req = _pendingRequest;
     if (req == null) return; // No pending request to answer.
-    final requestId = (req.payload['request_id'] ?? '').toString();
+    final promptId = req.promptId;
+    // Which vocabulary THIS prompt speaks: a canonical gateway names it
+    // `prompt_id` and fences it with `execution_generation`; a sidecar names it
+    // `request_id`. Guessing wrong is a refusal, not a warning.
+    final canonical = req.isCanonicalPrompt;
     // Transport identity captured NOW: if the send fails and the card is
     // restored for retry, the restored card must keep the id `request.cancel`
     // names, or the gateway can no longer withdraw what the user is looking
     // at (round-56 review finding 3).
     final capturedCardId = _pendingCardRequestId;
-    if (requestId.isEmpty) {
+    if (promptId.isEmpty) {
       // Without an id the request can never be answered; drop it rather than
       // trapping the user behind a card that cannot be dismissed.
       _pendingRequest = null;
@@ -4106,28 +4477,36 @@ class ChatStore extends ChangeNotifier {
     final params = <String, dynamic>{
       // The REQUEST's session, not the on-screen one. The card is deliberately
       // never suppressed, so it can belong to a conversation the user is not
-      // viewing; the gateway resolves a request_id only within that session's own
+      // viewing; the gateway resolves an id only within that session's own
       // queue, so replying with the active session's id finds nothing and returns
       // a success with resolved: 0. The user believes they approved while the
       // agent stays parked until it times out and is withdrawn (#35's symptom).
-      'session_id': (_pendingRequest?.payload['request_id'] == requestId
+      'session_id': (_pendingRequest?.payload['request_id'] == promptId
               ? _pendingRequest?.sessionId
               : null) ??
           _activeSessionId,
-      'request_id': requestId,
     };
+    if (canonical) {
+      params['prompt_id'] = promptId;
+      final generation = req.executionGeneration ?? _execGen;
+      if (generation != null) params['execution_generation'] = generation;
+    } else {
+      params['request_id'] = promptId;
+    }
     Future<Map<String, dynamic>> Function() send;
     if (req.type == 'approval.request') {
       params['choice'] = choice ?? (approved ? 'once' : 'deny');
       send = () => _client.request('approval.respond', params);
     } else {
-      if (isBatchQuestion) params['question_id'] = questionId;
+      // The batch form belongs to the sidecar; a canonical gateway declares
+      // exactly one `answer` per prompt and refuses anything else.
+      if (isBatchQuestion && !canonical) params['question_id'] = questionId;
       params['answer'] = choice ?? (approved ? 'yes' : 'no');
       send = () => _client.request('clarify.respond', params);
     }
     // Optimistically drop the card ONLY for a whole-request answer; a single
     // batch question leaves the prompt parked until every question is locked.
-    final wasBatchQuestion = isBatchQuestion;
+    final wasBatchQuestion = isBatchQuestion && !canonical;
     if (!wasBatchQuestion) {
       _pendingRequest = null;
       _pendingCardRequestId = null;
@@ -4189,27 +4568,31 @@ class ChatStore extends ChangeNotifier {
   Future<void> dismissPendingRequest() async {
     final req = _pendingRequest;
     if (req == null) return;
-    final requestId = (req.payload['request_id'] ?? '').toString();
+    final promptId = req.promptId;
+    final canonical = req.isCanonicalPrompt;
     _pendingRequest = null;
     _pendingCardRequestId = null;
     _clarifyAnswers.clear();
     _statusLine = '';
     _notify();
-    if (requestId.isEmpty) return;
+    if (promptId.isEmpty) return;
+    final params = <String, dynamic>{
+      'session_id': _activeSessionId,
+      if (canonical) ...{
+        'prompt_id': promptId,
+        if (req.executionGeneration != null || _execGen != null)
+          'execution_generation': req.executionGeneration ?? _execGen,
+      } else
+        'request_id': promptId,
+    };
     try {
       if (req.type == 'approval.request') {
-        await _client.request('approval.respond', {
-          'session_id': _activeSessionId,
-          'request_id': requestId,
-          'choice': 'deny',
-        });
+        params['choice'] = 'deny';
+        await _client.request('approval.respond', params);
       } else {
         // No question_id = cancel-all for a batch; an empty answer for single.
-        await _client.request('clarify.respond', {
-          'session_id': _activeSessionId,
-          'request_id': requestId,
-          'answer': '',
-        });
+        params['answer'] = '';
+        await _client.request('clarify.respond', params);
       }
     } catch (_) {
       // Dismissal is best-effort: the card is already gone locally.
@@ -4591,6 +4974,20 @@ class ChatStore extends ChangeNotifier {
     ++_attachGen;
     _sessRefreshTimer?.cancel();
     _sessRefreshPending = false;
+    // A notice belongs to the connection that pushed it. Leaving "disk almost
+    // full" on screen after a reconnect would be a stale claim about a host we
+    // are no longer talking to, and its withdraw key is long gone.
+    for (final t in _noticeTimers.values) {
+      t.cancel();
+    }
+    _noticeTimers.clear();
+    _gatewayNotices.clear();
+    _snackedText.clear();
+    if (_noticeOnScreenKey != null && _pendingRequest == null) {
+      _statusLine = '';
+    }
+    _noticeOnScreenKey = null;
+    _billingStepUp = null;
     // Use a short detach cap: if the transport is already dead (e.g.
     // socket closed) the default 120s request timeout would stall the
     // entire disconnect. Refs are PRESERVED (not cleared) on timeout
@@ -4636,6 +5033,10 @@ class ChatStore extends ChangeNotifier {
     _eventSub?.cancel();
     _requestSub?.cancel();
     _sessRefreshTimer?.cancel();
+    for (final t in _noticeTimers.values) {
+      t.cancel();
+    }
+    _noticeTimers.clear();
     // Defensive native cleanup for app/model teardown paths that bypass the
     // explicit Disconnect/Quit action. Manifest stopWithTask remains a
     // secondary Android safeguard.
