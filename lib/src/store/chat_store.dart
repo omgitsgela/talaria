@@ -1524,7 +1524,14 @@ class ChatStore extends ChangeNotifier {
     try {
       return await _client.request(method, build(sid), timeoutMs);
     } on GatewayError catch (e) {
-      if (e.code != 4001) rethrow;
+      // 4001 is overloaded, and the two meanings pull in opposite directions.
+      // The sidecar answers 4001 "session not found" for a reaped runtime, which
+      // is recoverable by re-resuming on the STORED id and retrying. The
+      // canonical dispatcher answers 4001 invalid_params when our own payload
+      // fails its closed contract — re-resuming fixes nothing and resending a
+      // refused request risks running a write twice. Only the first gets the
+      // recovery.
+      if (e.code != 4001 || e.isParamRefusal) rethrow;
       final stored = _activeStoredSessionId;
       if (stored == null || stored.isEmpty) rethrow;
       if (!await _recoverStaleActiveSession(stored)) rethrow;
@@ -1856,14 +1863,23 @@ class ChatStore extends ChangeNotifier {
           // thinking → tool → text ORDER in m.parts is preserved, so a sealed
           // "thought / action / commentary" round renders in the order it
           // actually happened (round 14 ordering fix).
-          // Skip when the prose ALREADY ends with this segment: it is on
-          // screen, so adding it again would double it. This also covers any
-          // gateway that omits the flag (the desktop has the same guard in
-          // `mergeFinalAssistantText`).
-          if (authoritative.isNotEmpty && !m.text.endsWith(authoritative)) {
-            if (ev.payload['already_streamed'] == true) {
+          // The gateway TELLS the client whether this segment was already
+          // streamed (`already_streamed`, required on `message.interim`), so
+          // trust the flag rather than a text heuristic. The old `endsWith`
+          // guess was wrong in both directions: a repeat of a sentence that
+          // lives in an EARLIER part of the same row appended it a second time,
+          // and a legitimately unstreamed segment whose tail happened to match
+          // was skipped. Only a gateway that omits the flag falls back to the
+          // heuristic, and it keeps the 2026-09-16 fix (never print the same
+          // sentence on both sides of a tool block).
+          final flag =
+              ev.payload.containsKey('already_streamed') ? ev.payload['already_streamed'] : null;
+          if (authoritative.isNotEmpty) {
+            if (flag == true) {
               m.setText(authoritative);
-            } else {
+            } else if (flag == false) {
+              if (!m.text.contains(authoritative)) m.appendText(authoritative);
+            } else if (!m.text.endsWith(authoritative)) {
               m.appendText(authoritative);
             }
           }
@@ -2443,7 +2459,21 @@ class ChatStore extends ChangeNotifier {
       }
       if (sameRoles) {
         for (var i = 0; i < fresh.length; i++) {
-          _messages[i].setTextParts([fresh[i].text]);
+          final incoming = fresh[i].text;
+          // A durable read that carries NO text for a position is not evidence
+          // that the reply disappeared. The gateway splits one turn into one row
+          // PER SEGMENT and every segment that ended in a tool call persists with
+          // an empty text and its reasoning only (`finish_reason='tool_calls'`,
+          // verified in the gateway's own rows: `content` is '' there), so an
+          // empty fresh text routinely lines up with a live row that legitimately
+          // holds prose. Erasing on position alone is how a conversation ends up
+          // showing only thinking traces: the answer is overwritten by the
+          // segment row that sits above it. Keep the prose the reader can see and
+          // let a genuine divergence (different length or roles) take the
+          // replacement path below, which is the authoritative rewrite.
+          if (!(incoming.isEmpty && _messages[i].text.isNotEmpty)) {
+            _messages[i].setTextParts([incoming]);
+          }
           // The durable read is the authority on attachments: a retained row
           // whose refs changed (an image ref the hydrator newly extracted, or
           // one history dropped) must carry the fresh refs, or the bubble
@@ -2458,8 +2488,22 @@ class ChatStore extends ChangeNotifier {
     while (prefix < fresh.length &&
         prefix < _messages.length &&
         fresh[prefix].role == _messages[prefix].role &&
-        fresh[prefix].text == _messages[prefix].text &&
+        (fresh[prefix].text == _messages[prefix].text ||
+            // The same position, and the durable row simply has no prose for
+            // it: keep the row the reader is looking at instead of replacing it
+            // with a thinking-only segment. A persisted row never goes from
+            // text to no-text — hiding drops the row, a withheld prompt carries
+            // marker text — so an empty durable text is a LAG, not a withdrawal.
+            // While a turn is live the stream is ahead of the durable rows by one
+            // segment, and replacing here is what leaves a busy conversation
+            // showing only thinking traces.
+            (fresh[prefix].text.isEmpty && _messages[prefix].text.isNotEmpty)) &&
         _sameRefs(fresh[prefix].attachments, _messages[prefix].attachments)) {
+      if (fresh[prefix].text.isEmpty && _messages[prefix].text.isNotEmpty) {
+        // Still take the durable read's authority on attachment refs (#33) while
+        // keeping the prose.
+        _messages[prefix].setAttachments(fresh[prefix].attachments);
+      }
       prefix++;
     }
     final appendedOnly = prefix >= _messages.length;
@@ -3567,8 +3611,15 @@ class ChatStore extends ChangeNotifier {
         // this text somewhere it was not written for.
         if (!_isSameSendTarget(sendStored, sendSid)) rethrow;
         final stored = sendStored;
+        // 4001 carries two opposite meanings and only one is worth a recovery.
+        // The sidecar answers 4001 "session not found" for a reaped runtime: the
+        // fix is to re-resume on the STORED id and submit again. The canonical
+        // dispatcher answers 4001 invalid_params when our own payload fails its
+        // closed contract — re-resuming fixes nothing and resending a refused
+        // prompt risks running a turn twice.
         final staleRuntime = e is GatewayError &&
             e.code == 4001 &&
+            !e.isParamRefusal &&
             attempt == 0 &&
             stored != null &&
             stored.isNotEmpty;

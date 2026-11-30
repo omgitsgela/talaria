@@ -59,10 +59,44 @@ class GatewayEvent {
 }
 
 class GatewayError implements Exception {
-  GatewayError(this.message, {this.code, this.data});
+  GatewayError(this.message, {this.code, this.data, this.method});
   final String message;
   final int? code;
   final Object? data;
+
+  /// Which RPC this refusal belongs to.
+  ///
+  /// A banner that says only "invalid params" cannot be acted on: this app makes
+  /// dozens of calls, several of them best-effort background reads that fire at
+  /// the same moment a send does, and without the method name a refused
+  /// `session.active_list` looks exactly like "your message failed to send".
+  final String? method;
+
+  /// The gateway's own domain reason, when it sent one (`data.reason`).
+  ///
+  /// Named `refusalReason`, not `reason`: `GatewayAuthError` already carries a
+  /// `reason` field meaning something else (why the AUTH gate said no), and a
+  /// field there would shadow this getter — the errors where the wording matters
+  /// most would then report the wrong word.
+  String get refusalReason {
+    final d = data;
+    if (d is Map && d['reason'] is String) return (d['reason'] as String);
+    return '';
+  }
+
+  /// True when the gateway refused THIS APP'S PAYLOAD rather than telling us the
+  /// session went away.
+  ///
+  /// The two share one code. The canonical dispatcher (`gateway/session_controls.py`)
+  /// answers `4001 invalid_params` when a param fails the closed contract, and
+  /// the older sidecar answers `4001` "session not found" when a runtime was
+  /// reaped. Same number, opposite meanings: one is a bug in this app that
+  /// retrying cannot fix, the other is recoverable by re-attaching. Treating the
+  /// first as the second hides the diagnosis and repeats a refused request.
+  bool get isParamRefusal =>
+      refusalReason == 'invalid_params' ||
+      message == 'invalid_params' ||
+      message.startsWith('invalid params for');
 
   /// Why the gateway refused, in its own words.
   ///
@@ -91,7 +125,12 @@ class GatewayError implements Exception {
   @override
   String toString() {
     final detail = serverDetail;
+    // The method rides AFTER the 'GatewayError(N): ' prefix because
+    // ChatStore._shortError strips that prefix for the banner: putting the
+    // method inside the parentheses would hide it exactly where the user needs
+    // it to tell a refused background read apart from a failed send.
     return 'GatewayError(${code ?? '-'}): $message'
+        '${method == null ? '' : ' ($method)'}'
         '${detail.isEmpty ? '' : ' [$detail]'}';
   }
 }
@@ -798,6 +837,20 @@ class GatewayClient {
     if (ch == null || _state != GwConnectionState.open) {
       throw GatewayError('gateway not connected');
     }
+    // A null param value is a refusal, never a default. The canonical gateway
+    // validates every payload against a closed model and refuses any validation
+    // error that is NOT "missing" with 4001 invalid_params
+    // (`tui_gateway/contracts/registry.py::canonical_param_problems`), so
+    // `{'session_id': null}` reaches the user as a bare "invalid params" with no
+    // hint that a value simply was not there. Refuse it locally and name the
+    // key. An optional that does not apply is OMITTED, never nulled.
+    for (final entry in params.entries) {
+      if (entry.value == null) {
+        throw GatewayError('refusing to send "$method": parameter "${entry.key}" '
+            'has no value',
+            method: method);
+      }
+    }
     final id = 'r${++_idSeq}';
     // Serialize BEFORE registering the pending completer: a synchronous
     // jsonEncode failure (e.g. a non-JSON parameter) must propagate straight
@@ -839,8 +892,20 @@ class GatewayClient {
           completer.completeError(e is GatewayError ? e : GatewayError('$e'));
         }
       }
-      rethrow;
+      // Every failed call funnels through here, so this is the one place that
+      // can say WHICH rpc was refused. Without it a refused best-effort
+      // background read and a failed send produce the identical banner.
+      // (An auth failure keeps its own type: the caller branches on
+      // GatewayAuthError.sessionExpired to decide whether the stored credential
+      // is dead, and rebuilding it as a plain GatewayError would lose that.)
+      throw _blame(e, method);
     }
+  }
+
+  /// Re-raise [e] tagged with the rpc that produced it.
+  static Object _blame(Object e, String method) {
+    if (e is! GatewayError || e is GatewayAuthError || e.method != null) return e;
+    return GatewayError(e.message, code: e.code, data: e.data, method: method);
   }
 
   /// Tell the gateway this client can answer server->client requests.

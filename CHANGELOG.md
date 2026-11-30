@@ -1,3 +1,46 @@
+## 1.4.8
+
+### build 65
+
+- **A conversation stopped showing its replies, only thinking traces.** The
+  gateway persists one assistant row PER SEGMENT: every segment that ended in a
+  tool call is stored with an empty `content` and its reasoning only
+  (`finish_reason='tool_calls'`), and the visible answer is a separate row. In
+  the session this was reported against, 105 of the 118 live assistant rows carry
+  no prose at all. While a turn is running the app re-reads the durable history,
+  and those rows lag the live stream by one segment - so the row sitting at the
+  answer's position had no text yet. Both merge paths then destroyed the reply:
+  the same-length path copied that empty text over the answer, and the
+  differing-length path treated the mismatch as a genuine divergence and deleted
+  the answer row. An answer row is now never overwritten by a row that carries no
+  text; a durable read still wins whenever it actually carries prose. Both paths
+  are pinned by tests that fail on 1.4.7 and pass here.
+- **`invalid params` now says what was wrong.** Every gateway refusal names the
+  RPC it came from - a background read and a send used to produce identical
+  banners. The field the gateway named is no longer dropped from the message, and
+  the app refuses to send a parameter with no value at all, locally, where the
+  key can be named: the canonical dispatcher rejects such a payload before its
+  handler runs, and its answer is a bare `invalid_params`.
+- **A refused send is no longer retried.** `4001` carries two opposite meanings:
+  the older sidecar means "the runtime was reaped" - recoverable by re-resuming
+  on the stored id and sending again - while the current dispatcher means "your
+  payload is malformed", where re-resuming fixes nothing. A malformed prompt used
+  to trigger a re-resume *and* a second submit, which could run a turn twice.
+  Only the first meaning gets the recovery now.
+- **A repeated sentence no longer stutters, and a needed one is no longer
+  dropped.** The gateway tells the client whether an interim segment was already
+  streamed (`already_streamed`, required on `message.interim`); the app now
+  trusts that flag instead of guessing from whether the visible text happens to
+  end with the segment. The guess appended a repeat when the sentence lived in an
+  earlier part of the same bubble, and skipped a segment whose tail merely
+  matched. A gateway that omits the flag still falls back to the old guard.
+- **New outbound check, run against the live gateway:** `test/round65_outbound_payload_probe_test.dart`
+  drives a realistic session through a recording client and
+  `scripts/audit_outbound_payloads.py` replays every captured payload through the
+  gateway's own parameter models. The existing key-name guard cannot see a
+  parameter assembled in a variable and cannot see a VALUE at all, which is the
+  class of break that took sign-in down in November.
+
 ## 1.4.7
 
 ### build 64
