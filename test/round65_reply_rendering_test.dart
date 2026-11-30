@@ -243,4 +243,65 @@ void main() {
         reason: 'a repeat durable read replaced the answer text with a '
             'thinking-only segment row');
   });
+
+  testWidgets('a re-hydration repaints the row that gained its reply',
+      (tester) async {
+    // A row's rendered subtree is memoized per State, and the transcript keys
+    // rows by INDEX (home_screen.dart `ValueKey('$_rowKey$v')`), so the State at
+    // index v survives a re-hydration of the same conversation. The memo gate in
+    // MessageBubble compares revision, theme and the markdown preference only -
+    // and every freshly hydrated message starts at revision 0. So when the
+    // hydration REPLACES the message objects (resume clears the transcript and
+    // installs new instances), the row at index v keeps painting the PREVIOUS
+    // message's subtree: the store holds the reply and the screen shows the
+    // thinking trace that was there before.
+    const trace = 'Checking the result before replying.';
+    const answer = 'THE REPLY ONLY THE STORE CAN SEE';
+
+    final gw = RGateway();
+    final store = await _open(tester, gw, [
+      {'role': 'user', 'text': 'What happened?', 'timestamp': 1.0, 'row_id': 1},
+      {
+        'role': 'assistant',
+        'text': '',
+        'reasoning': trace,
+        'timestamp': 2.0,
+        'row_id': 2
+      },
+    ]);
+    expect(find.textContaining(answer), findsNothing);
+
+    // Same conversation, re-attached: the assistant row now carries its answer.
+    gw.resumeReply = {
+      ...gw.resumeReply,
+      'messages': [
+        {
+          'role': 'user',
+          'text': 'What happened?',
+          'timestamp': 1.0,
+          'row_id': 1
+        },
+        {
+          'role': 'assistant',
+          'text': answer,
+          'reasoning': trace,
+          'timestamp': 2.0,
+          'row_id': 2
+        },
+      ],
+      'message_count': 2,
+    };
+
+    expect(await store.resumeSession('stored-r65', silent: true), isTrue);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 80));
+    await tester.pump();
+
+    final kept = store.messages.lastWhere((m) => m.role == 'assistant');
+    expect(kept.text, answer, reason: 'the store must hold the reply');
+    expect(find.textContaining(answer, findRichText: true), findsOneWidget,
+        reason: 'the row at this index kept painting the previous message '
+            'subtree: the reply exists in the store and never reaches the '
+            'screen, which reads as thinking traces with no answers');
+  });
 }

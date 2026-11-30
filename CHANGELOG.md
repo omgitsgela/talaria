@@ -1,3 +1,23 @@
+## 1.4.9
+
+### build 66
+Hotfix on 1.4.8 - one line, and it is the one that matches the reported screen.
+
+- **The reply was inside the app but never reached the display.** The transcript
+  identifies its rows by position, and each row caches the subtree it last
+  rendered so a scroll does not re-paint everything. That cache was keyed on the
+  message's revision, the theme and the markdown setting - and a message loaded
+  from the gateway starts at revision zero. So when a re-attach replaced the
+  transcript's message objects (it clears the list and installs new instances),
+  the row at that position saw "revision 0, same theme, same markdown" and kept
+  painting the PREVIOUS message's body: the thinking trace. The store held the
+  answer the whole time; only the picture was stale, which is exactly what "no
+  replies rendered, only thinking traces" looks like. The row now also records
+  which message its cached body belongs to, and a different message at the same
+  position always re-paints. A test that fails on 1.4.8 and passes here asserts
+  the text is on screen, not merely in the store - the earlier tests checked the
+  store and passed for that reason.
+
 ## 1.4.8
 
 ### build 65

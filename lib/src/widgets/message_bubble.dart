@@ -60,6 +60,16 @@ class _MessageBubbleState extends State<MessageBubble> {
   /// memoized subtree would otherwise keep the stale colors / rendering.
   ThemeData? _builtTheme;
   bool? _builtMarkdown;
+  // Which message the cached [_body] belongs to. Needed because the transcript
+  // keys its rows by INDEX (home_screen.dart `ValueKey('$_rowKey$v')`), so this
+  // State survives a re-hydration of the same conversation, and a freshly
+  // hydrated message starts at revision 0 — two DIFFERENT messages can line up
+  // with equal revisions at the same index. Revision alone then re-uses the
+  // previous message's subtree, so a row whose reply arrived during the
+  // re-hydration keeps painting the thinking trace: the store has the answer and
+  // the screen never shows it. `testMessageId` is per-instance identity and is
+  // preserved by `copy()`, so the snapshot this build receives still matches.
+  int? _builtMessageId;
   Widget? _body;
 
   @override
@@ -68,11 +78,13 @@ class _MessageBubbleState extends State<MessageBubble> {
     final theme = Theme.of(context);
     final markdown = MarkdownPreference.maybeOf(context)?.enabled.value ?? true;
     if (_body == null ||
+        msg.testMessageId != _builtMessageId ||
         msg.revision != _builtRevision ||
         _builtTheme != theme ||
         _builtMarkdown != markdown) {
       _body = _buildRow(theme, markdown);
       _builtRevision = msg.revision;
+      _builtMessageId = msg.testMessageId;
       _builtTheme = theme;
       _builtMarkdown = markdown;
       MessageBubble.testBuildCounts
