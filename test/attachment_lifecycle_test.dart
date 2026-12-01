@@ -349,8 +349,8 @@ void main() {
           'count': 1,
         },
         'session.resume' => {
-          'session_id': 'live-b',
-          'resumed': 'b',
+          'session_id': 'live-${p['session_id']}',
+          'resumed': p['session_id'],
           'messages': <Map<String, dynamic>>[],
           'info': {'model': 'm'},
         },

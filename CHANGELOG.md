@@ -1,3 +1,49 @@
+## 1.5.0
+
+### build 67
+Speaks the current Hermes gateway authority end to end. The gateway moved its
+session verbs behind a canonical dispatcher, and several app calls were still
+addressed to handlers it no longer serves.
+
+- **Reading a conversation shows the reply again.** `session.resume` now answers
+  rows the way an OpenAI message is shaped: `content`, not `text`. The reader
+  took `text` only, so every reopened conversation hydrated without its prompts
+  (a user row has no reasoning) and kept only the assistant rows that happened
+  to carry reasoning. That is exactly the "only thinking traces" screen. Both
+  read paths accept either key. Verified against the live gateway first: a
+  60-row resume carried `content` on 60/60 rows and `text` on 0/60, while
+  `session.history` still answers `text`.
+- **Sending.** Every `prompt.submit` now carries an admission identity. The
+  authority refuses a submit that names neither `submission_id` nor `input_id`
+  as invalid params, before any turn starts, so sends were being discarded.
+- **Photos reach the model.** Staged images are submitted as
+  `attachments: [{path, mime}]`; the mime comes from the upload reply. Removing
+  a staged image is local on this gateway, so it can no longer wedge a
+  conversation switch on a retired `image.detach` verb.
+- **Model picking** uses `session.mutate operation=model`, which is the
+  revision-fenced verb the authority serves; `config.set key=model` is refused
+  there with `use_session_mutation_model`. The expensive-model confirmation is
+  now the token the gateway issued, sent back verbatim.
+- **Rename, hide, delete, compress and workspace** use `session.mutate` and
+  `session.detach`. The old `session.title`, `session.set_hidden`,
+  `session.delete`, `session.compress`, `session.close` and
+  `session.workspace.move` verbs answer method-not-found. Delete also clears the
+  screen only after the delete commits, instead of blanking a conversation that
+  still exists.
+- **Reconnect** re-attaches the conversation it kept on screen and sends the
+  replay epoch with its cursor. A dropped socket detaches its subscription, and
+  a replay read is not an attach, so without both the recovered socket received
+  no deltas and no completion.
+- **The conversation list** asks for `scope: stored` with a valid page size and
+  follows `next_cursor`. The old 600-row request exceeded the authority's 200
+  cap and was refused, which left the fallback roster empty.
+- **Cards for a question or approval** clear when another client answers it:
+  the canonical retirement event is `clarify.settled` / `approval.settled`.
+- **The context meter** reads the usage snapshot the resume already carries, and
+  falls back to `session.stats`; `session.usage` is a sidecar name.
+- **Settings** asks for model options for the open conversation, so opening
+  Settings no longer repaints a pinned session as the profile default.
+
 ## 1.4.9
 
 ### build 66

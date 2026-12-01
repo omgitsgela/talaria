@@ -744,7 +744,15 @@ class GatewayClient {
         try {
           final res = await request(
             'session.events.since',
-            {'session_id': entry.key, 'last_seen': entry.value},
+            {
+              'session_id': entry.key,
+              'last_seen': entry.value,
+              // A replay cursor is (epoch, seq). Without the epoch the owner
+              // treats the cursor as a different process's and answers
+              // `snapshot_required` with NO events, so a reply's tail and its
+              // completion were lost across a background/reconnect.
+              if (_replayEpoch != null) 'replay_epoch': _replayEpoch,
+            },
             10000,
           );
           // Re-deliver requests still open on the gateway (the ring cannot
@@ -810,6 +818,14 @@ class GatewayClient {
     if (_replayEpoch == epoch) return;
     if (_replayEpoch != null) _lastSeenSeq.clear();
     _replayEpoch = epoch;
+  }
+
+  /// Adopt the replay epoch a `session.resume` / `session.create` snapshot
+  /// carries. A replay read is keyed by (epoch, seq); the owner answers a
+  /// mismatched epoch with `snapshot_required` and no events at all.
+  void noteReplayEpoch(String epoch) {
+    if (epoch.isEmpty) return;
+    _adoptReplayEpoch(epoch);
   }
 
   void _flushReplayHold() {

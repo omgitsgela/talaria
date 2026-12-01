@@ -35,8 +35,11 @@ class SessionRow {
         preview: (j['preview'] ?? '') as String,
         startedAt:
             j['started_at'] is num ? (j['started_at'] as num).toDouble() : 0,
-        lastActiveAt:
-            j['last_active'] is num ? (j['last_active'] as num).toDouble() : 0,
+        lastActiveAt: j['last_active'] is num
+            ? (j['last_active'] as num).toDouble()
+            : (j['last_active_at'] is num
+                ? (j['last_active_at'] as num).toDouble()
+                : 0),
         messageCount: j['message_count'] is int ? j['message_count'] as int : 0,
         source: (j['source'] ?? '') as String,
       );

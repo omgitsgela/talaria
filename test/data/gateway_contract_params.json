@@ -128,6 +128,16 @@
     "session_id"
    ]
   },
+  "model.options": {
+   "canonical": null,
+   "legacy": [
+    "explicit_only",
+    "include_unconfigured",
+    "profile",
+    "refresh",
+    "session_id"
+   ]
+  },
   "profiles.list": {
    "canonical": [
     "include_sessions",
@@ -280,6 +290,18 @@
     "session_id"
    ]
   },
+  "session.detach": {
+   "canonical": [
+    "end_reason",
+    "session_id",
+    "subscription_id"
+   ],
+   "canonical_required": [
+    "session_id",
+    "subscription_id"
+   ],
+   "legacy": null
+  },
   "session.events.since": {
    "canonical": [
     "last_seen",
@@ -342,6 +364,24 @@
     "title"
    ]
   },
+  "session.mutate": {
+   "canonical": [
+    "expected_generation",
+    "expected_revision",
+    "operation",
+    "payload",
+    "request_id",
+    "session_id"
+   ],
+   "canonical_required": [
+    "expected_revision",
+    "operation",
+    "payload",
+    "request_id",
+    "session_id"
+   ],
+   "legacy": null
+  },
   "session.resume": {
    "canonical": [
     "api_key",
@@ -385,13 +425,6 @@
     "profile",
     "session_id",
     "title"
-   ]
-  },
-  "session.usage": {
-   "canonical": null,
-   "legacy": [
-    "profile",
-    "session_id"
    ]
   },
   "session.workspace.move": {

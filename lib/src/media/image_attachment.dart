@@ -8,12 +8,18 @@ class PendingAttachment {
       {required this.ref,
       required this.filename,
       required this.sizeBytes,
-      this.bytes});
+      this.bytes,
+      this.mime});
 
   final String ref;
   final String filename;
   final int sizeBytes;
   final Uint8List? bytes;
+
+  /// The image's media type, from `image.attach_bytes`'s reply. A canonical
+  /// `prompt.submit` carries images as `attachments: [{path, mime}]`; without
+  /// the mime the gateway receives no media at all.
+  final String? mime;
 }
 
 class StagedImage {

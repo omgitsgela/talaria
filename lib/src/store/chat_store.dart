@@ -159,12 +159,151 @@ class ChatStore extends ChangeNotifier {
   /// calls a value stale.
   int? _execGen;
 
+  /// The active session's authority revision, from the last snapshot.
+  ///
+  /// Every canonical `session.mutate` is fenced on `expected_revision`, and a
+  /// stale value is refused as `revision_conflict` with no hint of the current
+  /// one. Snapshots (`session.create` / `session.resume`) and mutation receipts
+  /// carry it, so it is recorded from both.
+  int? _revision;
+
+  /// Revision by runtime sid or stored key, for conversations this app has
+  /// opened. A stored row never opened on this device reads 0, the value a
+  /// never-live session row carries.
+  final Map<String, int> _revisions = {};
+
+  /// The subscription this socket holds on the active session
+  /// (`session.resume` / `session.create`). `session.detach` requires it; the
+  /// stored key and the runtime id are different id spaces and cannot substitute.
+  String? _subscriptionId;
+
+  /// The stored conversation this app last ATTACHED successfully.
+  ///
+  /// [_activeStoredSessionId] is named early, before a switch's network work,
+  /// so the loading card can show its title; that makes it useless as evidence
+  /// of which conversation the socket is actually attached to. This one only
+  /// moves on a successful attach.
+  String? _attachedStoredId;
+
+  /// True once a canonical snapshot told us the authority serves this gateway.
+  /// Older sidecar gateways keep the legacy verbs (`session.title`,
+  /// `config.set key=model`, `image.detach`, `session.usage`), and the app
+  /// speaks those when no authority snapshot has been seen.
+  bool _canonical = false;
+
+  int _mutateSeq = 0;
+  int _submitSeq = 0;
+
   /// Test seam: the generation the next control verb would send.
   int? get executionGenerationForTest => _execGen;
 
   void _noteExecutionGeneration(Map<String, dynamic> res) {
     final raw = res['execution_generation'];
     if (raw is num) _execGen = raw.toInt();
+  }
+
+  /// Record the fencing state a canonical snapshot carries.
+  ///
+  /// Presence of `subscription_id`/`authority_epoch` is what makes a gateway
+  /// canonical: a sidecar snapshot has neither, and those gateways still serve
+  /// the legacy verbs this app falls back to.
+  void _noteSnapshot(Map<String, dynamic> res) {
+    final sub = res['subscription_id'];
+    if (sub is String && sub.isNotEmpty) {
+      _subscriptionId = sub;
+      _canonical = true;
+    }
+    if (res['authority_epoch'] is num) _canonical = true;
+    final epoch = res['replay_epoch'];
+    if (epoch is String && epoch.isNotEmpty) _client.noteReplayEpoch(epoch);
+    final raw = res['revision'];
+    if (raw is num) {
+      _revision = raw.toInt();
+      if (_activeSessionId != null) _revisions[_activeSessionId!] = _revision!;
+      if (_activeStoredSessionId != null) {
+        _revisions[_activeStoredSessionId!] = _revision!;
+      }
+    }
+  }
+
+  void _noteMutationRevision(String sid, Map<String, dynamic> res) {
+    final raw = res['revision'];
+    if (raw is! num) return;
+    _revision = raw.toInt();
+    _revisions[sid] = _revision!;
+    if (_activeSessionId != null) _revisions[_activeSessionId!] = _revision!;
+    if (_activeStoredSessionId != null) {
+      _revisions[_activeStoredSessionId!] = _revision!;
+    }
+  }
+
+  /// The gateway's domain reason for a refusal (`data.reason`), or a bare
+  /// message match for a sidecar that answers without structured data.
+  static String? _refusalReason(GatewayError e) {
+    final data = e.data;
+    if (data is Map && data['reason'] is String) {
+      return (data['reason'] as String);
+    }
+    return null;
+  }
+
+  /// Run one canonical `session.mutate`.
+  ///
+  /// The revision fence is what makes a committed write replay-safe, and the
+  /// gateway answers a stale one with `revision_conflict` and NO current value.
+  /// For the ACTIVE conversation the fresh snapshot is a silent resume, so the
+  /// retry can proceed; a row this app has not opened carries its stored
+  /// revision (0 when it never ran), and a conflict there is surfaced rather
+  /// than papered over.
+  Future<Map<String, dynamic>> _mutate(
+    String operation,
+    Map<String, dynamic> payload, {
+    String? sessionId,
+    bool generation = false,
+    bool retryStale = true,
+  }) async {
+    final sid = sessionId ?? _activeSessionId;
+    if (sid == null || sid.isEmpty) {
+      throw GatewayError('No conversation to change');
+    }
+    if (generation && _execGen == null) {
+      final stored = _activeStoredSessionId;
+      if (sid == _activeSessionId && stored != null && stored.isNotEmpty) {
+        await resumeSession(stored, silent: true);
+      }
+    }
+    // One identity per logical write: an exact retry replays the committed
+    // receipt instead of applying the operation twice.
+    final requestId = 'm${DateTime.now().microsecondsSinceEpoch}-${++_mutateSeq}';
+    Map<String, dynamic> params() => {
+          'session_id': sid,
+          'request_id': requestId,
+          'expected_revision': _revisions[sid] ?? 0,
+          'operation': operation,
+          'payload': payload,
+          if (generation && sid == _activeSessionId && _execGen != null)
+            'expected_generation': _execGen,
+        };
+    try {
+      final res = await _client.request('session.mutate', params());
+      _noteMutationRevision(sid, res);
+      return res;
+    } on GatewayError catch (e) {
+      final reason = _refusalReason(e);
+      final stale = reason == 'revision_conflict' || reason == 'stale_generation';
+      final stored = _activeStoredSessionId;
+      if (retryStale &&
+          stale &&
+          sid == _activeSessionId &&
+          stored != null &&
+          stored.isNotEmpty) {
+        await resumeSession(stored, silent: true);
+        final res = await _client.request('session.mutate', params());
+        _noteMutationRevision(sid, res);
+        return res;
+      }
+      rethrow;
+    }
   }
 
   /// True while the transcript of the active conversation is genuinely in
@@ -464,16 +603,25 @@ class ChatStore extends ChangeNotifier {
     final sid = _activeSessionId;
     if (sid == null || sid.isEmpty) return;
     if (_client.state != GwConnectionState.open) return;
-    try {
-      final res = await _client.request('session.usage', {'session_id': sid});
-      if (_disposed || _activeSessionId != sid) return;
-      final next = ContextUsage.fromUsage(res);
-      if (next != _context) {
-        _context = next;
-        _notify();
+    // `session.usage` is the sidecar verb; the canonical owner serves the same
+    // dict as `session.stats` (`gateway/session_usage.py::stats`). Try the one
+    // this gateway actually has, then the other once.
+    final methods = _canonical
+        ? const ['session.stats', 'session.usage']
+        : const ['session.usage', 'session.stats'];
+    for (final method in methods) {
+      try {
+        final res = await _client.request(method, {'session_id': sid});
+        if (_disposed || _activeSessionId != sid) return;
+        final next = ContextUsage.fromUsage(res);
+        if (next != _context) {
+          _context = next;
+          _notify();
+        }
+        return;
+      } catch (_) {
+        // Try the next spelling; the push sources fill this in on the next turn.
       }
-    } catch (_) {
-      // Best-effort; the event sources fill this in on the next turn.
     }
   }
 
@@ -1410,6 +1558,15 @@ class ChatStore extends ChangeNotifier {
     // view could show "Connected" in the header and "Connection lost —
     // reconnecting…" at the bottom of the transcript at the same time.
     _statusLine = '';
+    // A dropped socket DETACHED every subscription it held. The replay read is
+    // a cursor catch-up, not an attach, so without this resume the recovered
+    // socket has no live events for the conversation on screen: no deltas, no
+    // completion, no prompts. Silent, so the transcript does not flash a
+    // loading state or move the reader.
+    final stored = _activeStoredSessionId;
+    if (stored != null && stored.isNotEmpty) {
+      await resumeSession(stored, silent: true);
+    }
     await loadSessions();
     // Keep the socket alive while the app is backgrounded.
     unawaited(_fg.start());
@@ -2035,10 +2192,14 @@ class ChatStore extends ChangeNotifier {
         break;
       case 'clarify.expire':
       case 'approval.expire':
-        // The gateway retired the request: its deadline passed, or another
-        // client answered it. The desktop handles this; without it the card sat
-        // on screen forever, because a reply is rejected as "no pending clarify
-        // request" and every resume re-armed the card.
+      case 'clarify.settled':
+      case 'approval.settled':
+        // The gateway retired the request: its deadline passed, another
+        // client answered it, or the turn settled past it. A canonical gateway
+        // publishes `*.settled` (`gateway/session_pending_controls.py`); the
+        // legacy expire events remain for a sidecar. Without both, a card
+        // answered elsewhere stays on screen and its reply is refused as
+        // stale_generation.
         {
           // `prompt_id` on a canonical gateway, `request_id` on a sidecar: read
           // whichever the prompt was published with, or the retirement never
@@ -2387,7 +2548,7 @@ class ChatStore extends ChangeNotifier {
         if (m is! Map) continue;
         final role = (m['role'] ?? '') as String;
         if (role != 'user' && role != 'assistant') continue;
-        var content = m['text']?.toString() ?? '';
+        var content = ChatStore._rowText(m);
         // A reasoning-only assistant row (kept by the gateway so "Thinking…"
         // survives a reload) has no text but must not be dropped.
         final reasoning = role == 'assistant'
@@ -2435,6 +2596,40 @@ class ChatStore extends ChangeNotifier {
       _sessRefreshInFlight = false;
       _scheduleSessionRefresh();
     }
+  }
+
+  /// The body text of one `session.history` / `session.resume` row.
+  ///
+  /// The same transcript travels in two wire shapes. `session.history` is the
+  /// display projection (`tui_gateway/session_history.py::_history_to_messages`)
+  /// and names the body `text`. The canonical `session.resume`
+  /// (`gateway/session_controls.py::resume` → `local_history` →
+  /// `ConversationMessage.as_openai_message`) names it `content`, like an OpenAI
+  /// message, and carries NO `text` key at all (measured on the live gateway
+  /// 2026-12-01: 60/60 rows `content`, 0/60 `text`).
+  ///
+  /// Reading one key only hydrated every resume row empty. An assistant row
+  /// without reasoning was dropped outright, so a conversation opened without
+  /// its questions and showed only the thinking traces. Accept either key, and
+  /// the structured-parts form a native-vision row uses.
+  static String _rowText(Map m) {
+    final text = m['text'];
+    if (text is String && text.trim().isNotEmpty) return text;
+    final content = m['content'];
+    if (content is String && content.isNotEmpty) return content;
+    if (content is List) {
+      final parts = <String>[];
+      for (final part in content) {
+        if (part is String) {
+          parts.add(part);
+        } else if (part is Map) {
+          final piece = part['text'] ?? part['content'];
+          if (piece is String && piece.isNotEmpty) parts.add(piece);
+        }
+      }
+      if (parts.isNotEmpty) return parts.join('\n');
+    }
+    return text is String ? text : '';
   }
 
   /// Preserve existing message objects (tool chips, reasoning, pending/error
@@ -2639,6 +2834,9 @@ class ChatStore extends ChangeNotifier {
     );
     _activeSessionId = null;
     _verifiedLiveSessionId = null;
+    _activeStoredSessionId = null;
+    _attachedStoredId = null;
+    _subscriptionId = null;
     _messages.clear();
     _transcriptEpoch++;
     _streaming = false;
@@ -2663,6 +2861,57 @@ class ChatStore extends ChangeNotifier {
   bool _rosterTruncated = false;
   bool get rosterTruncated => _rosterTruncated;
 
+  /// null until the first WS roster attempt; true once a canonical
+  /// `scope: stored` listing answered, false when the gateway only speaks the
+  /// legacy shape. A canonical gateway refuses `limit` above 200 as
+  /// invalid_params, so the old 600-row request returned nothing at all.
+  bool? _rosterCanonical;
+
+  /// The WS roster, canonical shape first.
+  ///
+  /// `session.list` defaults to scope `live`; a stored roster needs
+  /// `scope: 'stored'`, at most 200 rows per page, and `next_cursor` paging.
+  /// The legacy shape (`{limit}` only) remains for a sidecar gateway.
+  Future<List<SessionRow>> _wsRoster() async {
+    if (_rosterCanonical != false) {
+      try {
+        final rows = <SessionRow>[];
+        String? cursor;
+        // Three pages preserve the old 600-row intent within the 200 cap.
+        for (var page = 0; page < 3; page++) {
+          final res = await _client.request('session.list', {
+            'scope': 'stored',
+            'limit': 200,
+            if (cursor != null && cursor.isNotEmpty) 'cursor': cursor,
+          });
+          final list = res['sessions'];
+          rows.addAll((list is List ? list : const <Map<String, dynamic>>[])
+              .whereType<Map<String, dynamic>>()
+              .map(SessionRow.fromJson));
+          cursor = res['next_cursor'] is String
+              ? res['next_cursor'] as String
+              : null;
+          if (cursor == null || cursor.isEmpty) break;
+        }
+        _rosterCanonical = true;
+        _rosterTruncated = cursor != null && cursor.isNotEmpty;
+        return rows;
+      } on GatewayError catch (e) {
+        if (_refusalReason(e) != 'invalid_params') rethrow;
+        _rosterCanonical = false;
+      }
+    }
+    final res =
+        await _client.request('session.list', {'limit': rosterFetchLimit});
+    final list = res['sessions'];
+    final rows = (list is List ? list : const <Map<String, dynamic>>[])
+        .whereType<Map<String, dynamic>>()
+        .map(SessionRow.fromJson)
+        .toList();
+    _rosterTruncated = rows.length >= rosterFetchLimit;
+    return rows;
+  }
+
   Future<void> loadSessions() async {
     if (_client.state != GwConnectionState.open) return;
     try {
@@ -2678,21 +2927,15 @@ class ChatStore extends ChangeNotifier {
       List<SessionRow> rows;
       if (rest != null) {
         rows = rest.map(SessionRow.fromJson).toList();
+        _rosterTruncated = rows.length >= rosterFetchLimit;
       } else {
-        final res =
-            await _client.request('session.list', {'limit': rosterFetchLimit});
-        final list = res['sessions'];
-        rows = (list is List ? list : const <Map<String, dynamic>>[])
-            .whereType<Map<String, dynamic>>()
-            .map(SessionRow.fromJson)
-            .toList();
+        rows = await _wsRoster();
       }
       // The gateway broadcasts `sessions.changed` on every DB write (and on
       // the 500ms mtime poll that can fire without a change), so this pull
       // runs often. Re-assigning an identical roster on every pull notified
       // every store listener — including the transcript's rebuild. Skip when
       // nothing changed.
-      _rosterTruncated = rows.length >= rosterFetchLimit;
       if (_rosterEqual(_sessions, rows)) return;
       _sessions
         ..clear()
@@ -2739,6 +2982,11 @@ class ChatStore extends ChangeNotifier {
     if (_client.state != GwConnectionState.open) return false;
     final generation = ++_selection;
     ++_attachGen;
+    // Whether this resume returns to the conversation this socket is already
+    // attached to. Judged against the ATTACHED identity, not the one named
+    // early for the loading card, so a retry after an aborted switch still
+    // detaches the old conversation's images.
+    final resumingSame = id == _attachedStoredId;
     // Switching to a DIFFERENT conversation: drop the transcript on screen NOW
     // so the loading state is actually visible. Leaving the previous
     // conversation's messages in place meant the switch showed nothing
@@ -2772,11 +3020,16 @@ class ChatStore extends ChangeNotifier {
       // Detach the outgoing session's gateway images BEFORE switching.
       // On success the local refs are removed; on failure they are
       // PRESERVED (with a visible error) so a still-queued image is
-      // never silently lost.
-      final detachResult = await _detachPending(
-        sessionId: _activeSessionId,
-        timeout: const Duration(seconds: 20),
-      );
+      // never silently lost. A resume of the SAME conversation (a reconnect
+      // re-attach, a stale-runtime recovery) keeps its composer attachments:
+      // a dropped socket must not discard a photo the user staged.
+      var detachResult = true;
+      if (!resumingSame) {
+        detachResult = await _detachPending(
+          sessionId: _activeSessionId,
+          timeout: const Duration(seconds: 20),
+        );
+      }
       if (_disposed || generation != _selection) return false;
       if (!detachResult && _pendingAttachments.isNotEmpty) {
         _fail('Could not clear previous attachments: detach failed');
@@ -2791,7 +3044,12 @@ class ChatStore extends ChangeNotifier {
       _activeSessionId = sid;
       _verifiedLiveSessionId = sid;
       _activeStoredSessionId =
-          (res['resumed'] ?? res['session_key'] ?? id).toString();
+          (res['resumed'] ??
+                  res['session_key'] ??
+                  res['stored_session_id'] ??
+                  id)
+              .toString();
+      _attachedStoredId = _activeStoredSessionId;
       _messages.clear();
       _transcriptEpoch++;
       _resetTrackedStatus();
@@ -2903,6 +3161,7 @@ class ChatStore extends ChangeNotifier {
   }
 
   void _hydrateFromResume(Map<String, dynamic> res) {
+    _noteSnapshot(res);
     final messages = res['messages'];
     final hydratedRows = messages is List ? messages.length : 0;
     if (messages is List && messages.isNotEmpty) {
@@ -2910,7 +3169,7 @@ class ChatStore extends ChangeNotifier {
         if (m is! Map) continue;
         final role = (m['role'] ?? '') as String;
         if (role != 'user' && role != 'assistant') continue;
-        var content = (m['text']?.toString() ?? '');
+        var content = _rowText(m);
         final reasoning = role == 'assistant'
             ? (m['reasoning'] ?? m['reasoning_content'])?.toString() ?? ''
             : '';
@@ -2948,6 +3207,14 @@ class ChatStore extends ChangeNotifier {
       setLiveModel(info['model'] as String,
           provider:
               info['provider'] is String ? info['provider'] as String : null);
+    }
+    // The resume snapshot already carries the current usage measurement
+    // (`snapshot_info` → `info.usage`). Applying it here is what makes the
+    // context meter appear as soon as a conversation opens; waiting for the
+    // separate read (a method the canonical owner no longer serves under the
+    // old name) left it blank until the next turn.
+    if (info is Map && info['usage'] is Map) {
+      _context = _usageFrom(Map<String, dynamic>.from(info));
     }
     // YOLO is per conversation. The resume's session info carries the
     // gateway's computed flag; without reading it here, the YoloBanner kept
@@ -3147,30 +3414,67 @@ class ChatStore extends ChangeNotifier {
     }
     final isViewing =
         id == _activeStoredSessionId || id == _activeSessionId;
+    final target = isViewing ? (_activeStoredSessionId ?? id) : id;
     if (isViewing) {
       final runtime = _activeSessionId;
-      if (runtime != null && runtime.isNotEmpty) {
-        // Finalize first; best-effort (a not-found close is fine — the
-        // delete RPC will say if the session is still live).
+      if (_canonical) {
+        // Refresh the revision fence right before the write. Admissions bump
+        // the session's runtime revision on every turn and the fence carries
+        // no way to read the current value otherwise, so a delete after a turn
+        // would be refused as revision_conflict and the row would survive.
+        final stored = _activeStoredSessionId;
+        if (stored != null && stored.isNotEmpty) {
+          try {
+            await resumeSession(stored, silent: true);
+          } catch (_) {}
+        }
+        // The authority's viewer close is `session.detach`, and it needs the
+        // subscription this socket holds. A detached session is idle, which is
+        // what makes the delete admissible.
+        final sub = _subscriptionId;
+        if (runtime != null &&
+            runtime.isNotEmpty &&
+            sub != null &&
+            sub.isNotEmpty) {
+          try {
+            await _client.request('session.detach', {
+              'session_id': runtime,
+              'subscription_id': sub,
+              'end_reason': 'session_delete',
+            });
+          } catch (_) {}
+          _subscriptionId = null;
+        }
+      } else if (runtime != null && runtime.isNotEmpty) {
+        // Sidecar: finalize the runtime first; best-effort (a not-found close
+        // is fine — the delete RPC will say if the session is still live).
         try {
           await _client.request('session.close', {'session_id': runtime});
         } catch (_) {}
-        // Reset the local view to a fresh draft BEFORE attempting the
-        // delete, so a failed delete cannot leave us pointing at a
-        // half-deleted, runtime-less session. The roster row survives the
-        // failure and re-resumes normally.
+      }
+    }
+    try {
+      if (_canonical) {
+        await _mutate('delete', const {}, sessionId: target, retryStale: false);
+      } else {
+        await _client.request('session.delete', {'session_id': id});
+      }
+      // Only a committed delete clears the screen. Resetting before the write
+      // left an empty view over a conversation that still existed when the
+      // delete was refused.
+      if (isViewing) {
         _activeSessionId = null;
         _activeStoredSessionId = null;
+        _verifiedLiveSessionId = null;
+        _subscriptionId = null;
+        _attachedStoredId = null;
         _messages.clear();
-      _transcriptEpoch++;
+        _transcriptEpoch++;
         _streaming = false;
         _statusLine = '';
         _activeGoal = null;
         _resetTrackedStatus();
       }
-    }
-    try {
-      await _client.request('session.delete', {'session_id': id});
       _sessions.removeWhere((s) => s.id == id);
       if (!_disposed) notifyListeners();
       await loadSessions();
@@ -3188,8 +3492,10 @@ class ChatStore extends ChangeNotifier {
     final t = title.trim();
     if (t.isEmpty) return;
     try {
-      final res = await _client
-          .request('session.title', {'session_id': id, 'title': t});
+      final res = _canonical
+          ? await _mutate('rename', {'title': t}, sessionId: id)
+          : await _client
+              .request('session.title', {'session_id': id, 'title': t});
       final returned = res['title']?.toString() ?? t;
       final idx = _sessions.indexWhere((s) => s.id == id);
       if (idx != -1) {
@@ -3204,8 +3510,13 @@ class ChatStore extends ChangeNotifier {
   /// Hide/unhide a session from the default roster (stays resumable by id).
   Future<void> setHidden(String id, bool hidden) async {
     try {
-      await _client
-          .request('session.set_hidden', {'session_id': id, 'hidden': hidden});
+      if (_canonical) {
+        // The authority calls this `archive`; `set_hidden` is a retired verb.
+        await _mutate('archive', {'archived': hidden}, sessionId: id);
+      } else {
+        await _client
+            .request('session.set_hidden', {'session_id': id, 'hidden': hidden});
+      }
       if (hidden) _sessions.removeWhere((s) => s.id == id);
       await loadSessions();
     } catch (e) {
@@ -3240,9 +3551,13 @@ class ChatStore extends ChangeNotifier {
       // second completion toast. The gateway's own `compressing` status
       // (4+ messages) can no longer double-announce: _compressing is now set.
       _announceCompressionStart();
-      final res =
-          await _client.request('session.compress', {'session_id': sid});
-      final locked = res['lock_held'] == true;
+      final res = _canonical
+          ? await _mutate('compress', const {}, sessionId: sid)
+          : await _client.request('session.compress', {'session_id': sid});
+      final status = res['status']?.toString() ?? '';
+      final locked = res['lock_held'] == true ||
+          status == 'lock_held' ||
+          status == 'busy';
       _compressing = false;
       _statusLine = locked
           ? (res['message']?.toString() ?? 'Compression lock held')
@@ -3264,8 +3579,16 @@ class ChatStore extends ChangeNotifier {
   /// `session_key`; [cwd] the target directory.
   Future<String?> moveWorkspace(String id, String cwd) async {
     try {
-      final res = await _client
-          .request('session.workspace.move', {'session_key': id, 'cwd': cwd});
+      if (_canonical && id != _activeStoredSessionId && id != _activeSessionId) {
+        // A workspace rewrite is fenced on the session's execution generation,
+        // which this app only holds for the conversation it has open.
+        _statusLine = 'Not a live conversation — open it first to move it';
+        return _statusLine;
+      }
+      final res = _canonical
+          ? await _mutate('workspace', {'cwd': cwd}, generation: true)
+          : await _client.request(
+              'session.workspace.move', {'session_key': id, 'cwd': cwd});
       final moved = res['cwd']?.toString() ?? cwd;
       _statusLine = 'Workspace → $moved';
       return moved;
@@ -3561,12 +3884,28 @@ class ChatStore extends ChangeNotifier {
     // switching away and discard a send that actually succeeded.
     final sendStored = _activeStoredSessionId;
     final sendSid = _activeSessionId;
+    // A canonical admission REQUIRES an identity: `prompt.submit` refuses a
+    // payload with neither `submission_id` nor `input_id` as invalid_params
+    // before the turn is admitted (`gateway/session_controls.py::submission`).
+    // One id per logical send, reused by the stale-runtime retry, so a retry
+    // replays the admission instead of running the same text twice.
+    final submissionId =
+        's${DateTime.now().microsecondsSinceEpoch}-${++_submitSeq}';
+    final imageAttachments = <Map<String, dynamic>>[
+      for (final ref in snapshot)
+        if (!ref.startsWith('@file:') &&
+            (_attachmentDetails[ref]?.mime ?? '').isNotEmpty)
+          {'path': ref, 'mime': _attachmentDetails[ref]!.mime!},
+    ];
     for (var attempt = 0; attempt < 2; attempt++) {
       try {
         final res = await _client.request('prompt.submit', {
           'session_id': _activeSessionId,
           'text': fullText,
+          if (_canonical) 'submission_id': submissionId,
           if (asQueue) 'queued': true,
+          if (_canonical && imageAttachments.isNotEmpty)
+            'attachments': imageAttachments,
         });
         // Remove only the snapshotted refs; refs added during submit survive.
         for (final ref in snapshot) {
@@ -4152,6 +4491,13 @@ class ChatStore extends ChangeNotifier {
     _noteExecutionGeneration(res);
     _activeSessionId = sid;
     _verifiedLiveSessionId = sid;
+    final stored = (res['stored_session_id'] ?? res['session_key'] ?? '')
+        .toString();
+    if (stored.isNotEmpty) {
+      _activeStoredSessionId = stored;
+      _attachedStoredId = stored;
+    }
+    _noteSnapshot(res);
     return sid;
   }
 
@@ -4179,6 +4525,20 @@ class ChatStore extends ChangeNotifier {
       // Nothing to reach the gateway for; safe to drop the whole list.
       _pendingAttachments.clear();
       _attachmentDetails.clear();
+      for (final ref in queuedRefs) {
+        _queuedImages.remove(ref);
+      }
+      return true;
+    }
+    if (_canonical) {
+      // A canonical gateway stages image bytes as a plain file: the prompt
+      // carries them as `attachments`, and there is no per-session queue to
+      // detach from (`image.detach` is a sidecar verb). Removing the reference
+      // IS the detach; leaving the staged file behind costs nothing and must
+      // never block a conversation switch.
+      for (final ref in imageRefs) {
+        _removeAttachment(ref);
+      }
       for (final ref in queuedRefs) {
         _queuedImages.remove(ref);
       }
@@ -4242,7 +4602,7 @@ class ChatStore extends ChangeNotifier {
       // (bumped by every lifecycle transition) correctly marks the result stale.
       if (attachGen != _attachGen || sid != _activeSessionId) {
         final path = result.path;
-        if (path.isNotEmpty) {
+        if (path.isNotEmpty && !_canonical) {
           try {
             await _client
                 .request('image.detach', {'session_id': sid, 'path': path});
@@ -4255,7 +4615,8 @@ class ChatStore extends ChangeNotifier {
         _pendingAttachments.add(ref);
         final copy = Uint8List.fromList(bytes);
         _attachmentDetails[ref] = PendingAttachment(ref: ref, filename: filename,
-            sizeBytes: bytes.length, bytes: copy);
+            sizeBytes: bytes.length, bytes: copy,
+            mime: result.metadata['mime']?.toString());
         // Retain the bytes under the staged path: that is how the stored
         // transcript will name this image, and a phone cannot fetch a gateway
         // path, so this copy is what lets the user's own photo appear in the
@@ -4654,10 +5015,16 @@ class ChatStore extends ChangeNotifier {
 
   Future<void> loadModels() async {
     if (_client.state != GwConnectionState.open) return;
+    // The options endpoint is SESSION-scoped: without `session_id` it answers
+    // the profile default, and painting that as the conversation's model made
+    // a pinned session read as switched the moment Settings opened
+    // (`gateway/session_config.py::model_options`).
+    final sid = _activeSessionId;
     Map<String, dynamic> res = const {};
     String rawCurrent = '';
     try {
-      res = await _client.request('model.options');
+      res = await _client.request('model.options',
+          {if (sid != null && sid.isNotEmpty) 'session_id': sid});
       final providers = res['providers'];
       // The gateway returns the actual current model at the top level,
       // e.g. {model: "openai/gpt-4o", provider: "openai", providers: [...]}.
@@ -4708,7 +5075,11 @@ class ChatStore extends ChangeNotifier {
     // moving after in-app switches (the load-time isCurrent flags are stale
     // after that).
     if (rawCurrent.isNotEmpty) {
-      setLiveModel(rawCurrent, provider: res['provider'] as String?);
+      // A response for a conversation the user already left must not repaint
+      // the header of the one they are looking at.
+      if (sid == null || _activeSessionId == sid) {
+        setLiveModel(rawCurrent, provider: res['provider'] as String?);
+      }
     }
     if (!_disposed) notifyListeners();
   }
@@ -4901,10 +5272,58 @@ class ChatStore extends ChangeNotifier {
   int get settleWaitCountForTest => _settleWaitCount;
   void resetSettleWaitCountForTest() => _settleWaitCount = 0;
 
-  /// Switch the model for the active session via `config.set model`. [value]
-  /// may carry provider flags (e.g. `openai/gpt-5`). When the gateway flags
-  /// the model as expensive it returns a `confirm_required` result; pass
-  /// [confirmExpensive] to approve.
+  /// The canonical model pick: `session.mutate operation=model`.
+  ///
+  /// `config.set key=model` is refused outright on the authority
+  /// (`gateway/session_busy_controls.py::busy_config` answers
+  /// `use_session_mutation_model`): the pick is a revision-fenced,
+  /// retry-idempotent mutation, and an expensive-model confirmation is a TOKEN
+  /// the gateway issues and only accepts back verbatim, never a boolean.
+  String? _modelConfirmToken;
+  String? _modelConfirmValue;
+
+  Future<Map<String, dynamic>> _setModelCanonical(String value,
+      {required bool confirmExpensive}) async {
+    final parts = value.split(' --provider ');
+    final model = parts.first.trim();
+    final provider = parts.length > 1 ? parts.last.trim() : '';
+    final payload = <String, dynamic>{
+      'model': model,
+      if (provider.isNotEmpty) 'provider': provider,
+      if (confirmExpensive &&
+          _modelConfirmToken != null &&
+          _modelConfirmValue == value)
+        'confirm': _modelConfirmToken,
+    };
+    final res = await _mutate('model', payload, generation: true);
+    if (res['confirm_required'] == true) {
+      _modelConfirmToken = res['confirm']?.toString();
+      _modelConfirmValue = value;
+      return {
+        'confirm_required': true,
+        'confirm_message': res['confirm_message'] ?? 'confirm to continue',
+        'value': res['target_model'] ?? value,
+      };
+    }
+    _modelConfirmToken = null;
+    _modelConfirmValue = null;
+    final appliedModel = res['model']?.toString() ?? model;
+    final appliedProvider = res['provider']?.toString() ?? provider;
+    return {
+      'value': appliedProvider.isEmpty
+          ? appliedModel
+          : '$appliedModel --provider $appliedProvider',
+      'warning': res['warning'] ?? '',
+      'deferred': res['status']?.toString() == 'deferred',
+      'note': res['note'] ?? '',
+    };
+  }
+
+  /// Switch the model for the active session.
+  ///
+  /// [value] may carry provider flags (e.g. `openai/gpt-5 --provider openai`).
+  /// When the gateway flags the model as expensive it returns a
+  /// `confirm_required` result; pass [confirmExpensive] to approve.
   Future<SetModelResult> setModel(String value,
       {bool confirmExpensive = false, bool retryOnStale = true}) async {
     if (_client.state != GwConnectionState.open) {
@@ -4927,12 +5346,15 @@ class ChatStore extends ChangeNotifier {
       return SetModelResult(status: SetModelStatus.error, error: msg);
     }
     try {
-      final res = await _client.request('config.set', {
-        'key': 'model',
-        'value': value,
-        'session_id': _activeSessionId ?? '',
-        'confirm_expensive_model': confirmExpensive,
-      });
+      final res = _canonical
+          ? await _setModelCanonical(value,
+              confirmExpensive: confirmExpensive)
+          : await _client.request('config.set', {
+              'key': 'model',
+              'value': value,
+              'session_id': _activeSessionId ?? '',
+              'confirm_expensive_model': confirmExpensive,
+            });
       if (res['confirm_required'] == true) {
         _statusLine =
             'Expensive model: ${res['confirm_message'] ?? 'confirm to continue'}';
@@ -4992,6 +5414,7 @@ class ChatStore extends ChangeNotifier {
       // stale-runtime recovery.
       final stored = _activeStoredSessionId;
       if (retryOnStale &&
+          !_canonical &&
           e is GatewayError &&
           e.code == 4001 &&
           stored != null &&

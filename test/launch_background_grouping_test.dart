@@ -120,11 +120,11 @@ void main() {
     expect(store.messages, isEmpty);
   });
 
-  // ── Bug 2: reconnecting must NOT re-open the old conversation ──────
+  // ── Reconnect must re-attach the SAME conversation ────────────────
 
   test(
-      'a background reconnect preserves the active session and does not '
-      're-resume', () async {
+      'a background reconnect re-attaches the active session and does not '
+      'swap conversations', () async {
     final gw = StoreGateway();
     final store = ChatStore(config: config, client: gw);
     addTearDown(store.dispose);
@@ -134,15 +134,22 @@ void main() {
     expect(store.activeSessionId, 'live-a');
     final resumesBefore = gw.count('session.resume');
 
-    // The socket drops (app backgrounded) and recovers.
+    // The socket drops (app backgrounded) and recovers. The drop detached the
+    // subscription, so recovery must re-attach it: a replay read is a cursor
+    // catch-up, not an attach, and without this the recovered socket receives
+    // no deltas, completion or prompts for the conversation on screen.
     gw.emitState(GwConnectionState.reconnecting);
     gw.emitState(GwConnectionState.open);
     await pumpEventQueue();
 
     expect(store.activeSessionId, 'live-a',
         reason: 'recovery must not swap the active conversation');
-    expect(gw.count('session.resume'), resumesBefore,
-        reason: 'recovery must not issue another session.resume');
+    expect(gw.count('session.resume'), resumesBefore + 1,
+        reason: 'recovery must re-attach the conversation it kept on screen');
+    final resume =
+        gw.calls.lastWhere((c) => c.$1 == 'session.resume').$2;
+    expect(resume['session_id'], 'a',
+        reason: 'a re-attach names the STORED id, never a stale runtime id');
     expect(gw.called('session.list'), isTrue,
         reason: 'the roster should still refresh on recovery');
   });
