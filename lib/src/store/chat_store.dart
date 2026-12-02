@@ -191,6 +191,10 @@ class ChatStore extends ChangeNotifier {
   /// speaks those when no authority snapshot has been seen.
   bool _canonical = false;
 
+  /// Whether this connection has asked the gateway which protocol it serves.
+  /// [connect] resets it, so a reconnect to a different gateway re-learns.
+  bool _protocolProbed = false;
+
   int _mutateSeq = 0;
   int _submitSeq = 0;
 
@@ -246,6 +250,16 @@ class ChatStore extends ChangeNotifier {
     }
     return null;
   }
+
+  /// True when the backend does not serve the method at all (`-32601`).
+  ///
+  /// This is not a refusal of the payload: it means the verb was retired (a
+  /// canonical gateway owns it) or never existed (a sidecar). Callers use it to
+  /// switch protocol instead of showing "invalid params".
+  static bool _isUnknownMethod(GatewayError e) =>
+      e.code == -32601 ||
+      _refusalReason(e) == 'unknown_method' ||
+      e.message.startsWith('unknown method');
 
   /// Run one canonical `session.mutate`.
   ///
@@ -1399,6 +1413,7 @@ class ChatStore extends ChangeNotifier {
 
   Future<void> connect() async {
     _connectError = null;
+    _protocolProbed = false;
     notifyListeners();
     try {
       await _client.connect();
@@ -1420,7 +1435,6 @@ class ChatStore extends ChangeNotifier {
       // while Desktop kept working. The app's keep-alive is its own foreground
       // service, never this flag, so there is nothing to lose by dropping it.
       final res = await _client.request('session.create', {'hidden': false});
-      _noteExecutionGeneration(res);
       final sid = res['session_id'] as String? ?? '';
       if (sid.isEmpty) {
         // Gateway returned no id (e.g. transient); fall back to a local
@@ -1431,7 +1445,17 @@ class ChatStore extends ChangeNotifier {
       }
       _activeSessionId = sid;
       _verifiedLiveSessionId = sid;
-      _activeStoredSessionId = null;
+      final stored = (res['stored_session_id'] ?? res['session_key'] ?? '')
+          .toString();
+      _activeStoredSessionId = stored.isEmpty ? null : stored;
+      _attachedStoredId = _activeStoredSessionId;
+      // The authority's create answers with the resume snapshot. Recording it
+      // is what teaches this store the gateway is canonical: skipping this
+      // left a cold start believing the backend was a legacy sidecar, so the
+      // first delete/rename from the roster called `session.delete`/`title`
+      // and got `unknown_method` from a gateway that serves the authority.
+      _noteSnapshot(res);
+      _noteExecutionGeneration(res);
       _messages.clear();
       _transcriptEpoch++;
       _streaming = false;
@@ -2876,6 +2900,36 @@ class ChatStore extends ChangeNotifier {
   /// invalid_params, so the old 600-row request returned nothing at all.
   bool? _rosterCanonical;
 
+  /// Settle which session protocol this gateway serves, once per connection.
+  ///
+  /// The canonical marker used to be learned only from a resume snapshot. A
+  /// cold start that never opened a conversation (the roster comes from REST,
+  /// and the startup create used to skip [ChatStore._noteSnapshot]) stayed on
+  /// the legacy verbs, so deleting or renaming from the list called
+  /// `session.delete`/`session.title` and got `unknown_method` from a gateway
+  /// that does serve the authority. One one-row stored-scope list answers it.
+  Future<void> _learnGatewayProtocol() async {
+    if (_protocolProbed) return;
+    _protocolProbed = true;
+    try {
+      final res =
+          await _client.request('session.list', {'scope': 'stored', 'limit': 1});
+      final canonical = res['scope'] == 'stored';
+      _canonical = canonical;
+      _rosterCanonical = canonical;
+    } on GatewayError catch (e) {
+      final reason = _refusalReason(e);
+      if (reason == 'invalid_params' || reason == 'unknown_method') {
+        _canonical = false;
+        if (reason == 'invalid_params') _rosterCanonical = false;
+      } else {
+        _protocolProbed = false; // transient: ask again on the next pull
+      }
+    } catch (_) {
+      _protocolProbed = false;
+    }
+  }
+
   /// The WS roster, canonical shape first.
   ///
   /// `session.list` defaults to scope `live`; a stored roster needs
@@ -2886,6 +2940,7 @@ class ChatStore extends ChangeNotifier {
       try {
         final rows = <SessionRow>[];
         String? cursor;
+        var sawStoredScope = false;
         // Three pages preserve the old 600-row intent within the 200 cap.
         for (var page = 0; page < 3; page++) {
           final res = await _client.request('session.list', {
@@ -2897,12 +2952,21 @@ class ChatStore extends ChangeNotifier {
           rows.addAll((list is List ? list : const <Map<String, dynamic>>[])
               .whereType<Map<String, dynamic>>()
               .map(SessionRow.fromJson));
+          if (res['scope'] == 'stored') sawStoredScope = true;
           cursor = res['next_cursor'] is String
               ? res['next_cursor'] as String
               : null;
           if (cursor == null || cursor.isEmpty) break;
         }
-        _rosterCanonical = true;
+        if (sawStoredScope) {
+          // Only the authority echoes the scope it served; a legacy handler
+          // that silently ignores unknown keys answers with rows alone, and
+          // guessing canonical from that would switch every verb under it.
+          _canonical = true;
+          _rosterCanonical = true;
+        } else {
+          _rosterCanonical ??= false;
+        }
         _rosterTruncated = cursor != null && cursor.isNotEmpty;
         return rows;
       } on GatewayError catch (e) {
@@ -2937,6 +3001,9 @@ class ChatStore extends ChangeNotifier {
       if (rest != null) {
         rows = rest.map(SessionRow.fromJson).toList();
         _rosterTruncated = rows.length >= rosterFetchLimit;
+        // REST carries the activity stamp but says nothing about the session
+        // protocol; settle that before the roster offers rename/delete.
+        await _learnGatewayProtocol();
       } else {
         rows = await _wsRoster();
       }
@@ -3515,7 +3582,22 @@ class ChatStore extends ChangeNotifier {
             expectedGeneration: generation,
             retryStale: false);
       } else {
-        await _client.request('session.delete', {'session_id': id});
+        try {
+          await _client.request('session.delete', {'session_id': id});
+        } on GatewayError catch (e) {
+          if (!_isUnknownMethod(e)) rethrow;
+          // The backend does not serve `session.delete`, so it owns the
+          // authority and our protocol flag was stale (cold start, connection
+          // swapped). Retry through the canonical mutation instead of showing
+          // the raw method-not-found.
+          _canonical = true;
+          final fences = await _readFences(id);
+          if (fences == null) rethrow;
+          await _mutate('delete', const {},
+              sessionId: fences.id,
+              expectedGeneration: fences.generation,
+              retryStale: false);
+        }
       }
       // Only a committed delete clears the screen. Resetting before the write
       // left an empty view over a conversation that still existed when the

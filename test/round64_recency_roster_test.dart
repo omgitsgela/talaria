@@ -99,8 +99,16 @@ void main() {
           http: GatewayHttp(_cfg, client: _restRoster(rest)));
       addTearDown(store.dispose);
       await store.loadSessions();
-      expect(ws.calls.where((c) => c.$1 == 'session.list'), isEmpty,
-          reason: 'REST hit means the WS session.list fallback must not run');
+      final rosterCalls = ws.calls
+          .where((c) => c.$1 == 'session.list' && c.$2['limit'] != 1)
+          .toList();
+      expect(rosterCalls, isEmpty,
+          reason: 'REST hit means the WS roster fallback must not run; only '
+              'the one-row protocol probe is allowed');
+      final probe = ws.calls.lastWhere((c) => c.$1 == 'session.list');
+      expect(probe.$2, {'scope': 'stored', 'limit': 1},
+          reason: 'the probe settles which protocol the gateway serves '
+              'without pulling the roster again');
       expect(store.sessions.map((s) => s.id),
           containsAll(['old-but-active', 'recent-both']));
       final old = store.sessions.firstWhere((s) => s.id == 'old-but-active');

@@ -30,6 +30,18 @@ class CGateway extends GatewayClient {
   final calls = <(String, Map<String, dynamic>)>[];
   Map<String, dynamic> resumeReply = const {};
 
+  /// When set, the retired legacy delete answers -32601 like the authority's
+  /// dispatcher does for a verb it does not serve.
+  bool refuseLegacyDelete = false;
+
+  /// When set, the canonical stored-scope roster is refused, so only a create
+  /// or resume snapshot can teach the app the authority.
+  bool legacyRoster = false;
+
+  /// When set, `session.create` answers without the resume snapshot, exactly
+  /// like a legacy sidecar.
+  bool legacyCreate = false;
+
   @override
   GwConnectionState get state => GwConnectionState.open;
   @override
@@ -43,7 +55,25 @@ class CGateway extends GatewayClient {
   Future<Map<String, dynamic>> request(String method,
       [Map<String, dynamic> params = const {}, int timeoutMs = 120000]) async {
     calls.add((method, Map<String, dynamic>.from(params)));
+    if (method == 'session.delete' && refuseLegacyDelete) {
+      throw GatewayError('unknown method: session.delete - not available on '
+          'this Hermes backend',
+          code: -32601, data: {'reason': 'unknown_method'}, method: method);
+    }
+    if (method == 'session.list' && legacyRoster && params.containsKey('scope')) {
+      throw GatewayError('invalid_params',
+          code: 4001, data: {'reason': 'invalid_params'}, method: method);
+    }
     return switch (method) {
+      'session.create' => legacyCreate
+          ? <String, dynamic>{'session_id': ''}
+          : <String, dynamic>{
+              ..._canonicalSnapshot(),
+              'session_id': 'rt-new',
+              'stored_session_id': 'stored-new',
+              'subscription_id': 'sub-new',
+              'messages': <Map<String, dynamic>>[],
+            },
       'session.resume' => resumeReply,
       'session.active_list' => {
           'sessions': [
@@ -245,6 +275,68 @@ void main() {
     expect(del['expected_revision'], 11);
     expect(store.activeSessionId, 'rt-r68',
         reason: 'deleting another row must not close the open conversation');
+  });
+
+  testWidgets('the startup create teaches the app the authority', (tester) async {
+    // The roster refuses the canonical shape, so only the create snapshot can
+    // tell this store what the gateway is. That is the cold-start path that
+    // answered `unknown_method` for session.delete.
+    final gw = CGateway()..legacyRoster = true;
+    SharedPreferences.setMockInitialValues({});
+    final store = ChatStore(config: _cfg, client: gw);
+    addTearDown(store.dispose);
+    await store.connect();
+    expect(gw.calls.any((c) => c.$1 == 'session.create'), isTrue);
+
+    gw.resumeReply = {
+      ..._canonicalSnapshot(),
+      'session_id': 'rt-other',
+      'stored_session_id': 'other',
+      'subscription_id': 'sub-other',
+      'revision': 11,
+      'execution_generation': 5,
+      'messages': <Map<String, dynamic>>[],
+    };
+    expect(await store.deleteSession('other'), isTrue);
+    expect(gw.calls.where((c) => c.$1 == 'session.delete'), isEmpty,
+        reason: 'a create snapshot marks the gateway canonical, so the roster '
+            'never reaches for the retired verb');
+    final (_, del) = gw.last('session.mutate');
+    expect(del['session_id'], 'rt-other');
+    expect(del['expected_generation'], 5);
+  });
+
+  testWidgets('a delete that meets the retired verb retries as a mutation',
+      (tester) async {
+    // Even if the protocol belief is stale, a -32601 on the legacy verb means
+    // the authority owns it, so the app retries the canonical write instead of
+    // showing "unknown method".
+    final gw = CGateway()
+      ..legacyRoster = true
+      ..legacyCreate = true
+      ..refuseLegacyDelete = true;
+    SharedPreferences.setMockInitialValues({});
+    final store = ChatStore(config: _cfg, client: gw);
+    addTearDown(store.dispose);
+    await store.connect();
+
+    gw.resumeReply = {
+      ..._canonicalSnapshot(),
+      'session_id': 'rt-other',
+      'stored_session_id': 'other',
+      'subscription_id': 'sub-other',
+      'revision': 11,
+      'execution_generation': 5,
+      'messages': <Map<String, dynamic>>[],
+    };
+    expect(await store.deleteSession('other'), isTrue);
+    expect(gw.calls.where((c) => c.$1 == 'session.delete').length, 1,
+        reason: 'the legacy attempt is made once, then abandoned on -32601');
+    final (_, del) = gw.last('session.mutate');
+    expect(del['operation'], 'delete');
+    expect(del['session_id'], 'rt-other');
+    expect(del['expected_generation'], 5);
+    expect(del['expected_revision'], 11);
   });
 
   testWidgets('compress for an open conversation carries a generation fence',

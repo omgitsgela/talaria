@@ -1,3 +1,24 @@
+## 1.5.2
+
+### build 69
+- **Delete works from the conversation list on a cold start.** The startup
+  `session.create` answers with the full resume snapshot, but the connect path
+  threw it away, so the app never learned the gateway was canonical until a
+  conversation was opened. Deleting from the list therefore called the retired
+  `session.delete` and got `unknown method`. The create snapshot is now
+  recorded, and a cold start knows the authority immediately.
+- **The protocol is settled once per connection.** When the roster comes from
+  REST (the normal path), a one-row stored-scope `session.list` now answers
+  which protocol the gateway serves. Only a reply that echoes `scope: stored`
+  counts, because a legacy handler that ignores unknown keys would otherwise
+  look canonical.
+- **A retired verb self-heals.** If a delete still meets `-32601`, the app
+  retries the write as a `session.mutate` with fences read from a resume
+  instead of showing "unknown method".
+- Verified live: a hidden scratch session created, resumed, detached and
+  deleted through that path (`deleted_ids` returned, resume afterwards
+  `not_found`).
+
 ## 1.5.1
 
 ### build 68
