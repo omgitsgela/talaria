@@ -260,30 +260,39 @@ class ChatStore extends ChangeNotifier {
     Map<String, dynamic> payload, {
     String? sessionId,
     bool generation = false,
+    int? expectedGeneration,
     bool retryStale = true,
   }) async {
     final sid = sessionId ?? _activeSessionId;
     if (sid == null || sid.isEmpty) {
       throw GatewayError('No conversation to change');
     }
-    if (generation && _execGen == null) {
+    if (expectedGeneration == null &&
+        generation &&
+        sid == _activeSessionId &&
+        _execGen == null) {
       final stored = _activeStoredSessionId;
-      if (sid == _activeSessionId && stored != null && stored.isNotEmpty) {
+      if (stored != null && stored.isNotEmpty) {
         await resumeSession(stored, silent: true);
       }
     }
     // One identity per logical write: an exact retry replays the committed
     // receipt instead of applying the operation twice.
     final requestId = 'm${DateTime.now().microsecondsSinceEpoch}-${++_mutateSeq}';
-    Map<String, dynamic> params() => {
-          'session_id': sid,
-          'request_id': requestId,
-          'expected_revision': _revisions[sid] ?? 0,
-          'operation': operation,
-          'payload': payload,
-          if (generation && sid == _activeSessionId && _execGen != null)
-            'expected_generation': _execGen,
-        };
+    // Read the generation INSIDE the builder: the stale-fence retry resumes
+    // first, and a captured value would resend the fence that just failed.
+    Map<String, dynamic> params() {
+      final g = expectedGeneration ??
+          (generation && sid == _activeSessionId ? _execGen : null);
+      return {
+        'session_id': sid,
+        'request_id': requestId,
+        'expected_revision': _revisions[sid] ?? 0,
+        'operation': operation,
+        'payload': payload,
+        if (g != null) 'expected_generation': g,
+      };
+    }
     try {
       final res = await _client.request('session.mutate', params());
       _noteMutationRevision(sid, res);
@@ -3393,19 +3402,51 @@ class ChatStore extends ChangeNotifier {
     }
   }
 
-  /// Delete a stored session. [id] is the STORED session key (the roster
-  /// row's id — `session.list`/`session.delete` both live in stored-key
-  /// space, NOT the runtime sid).
+  /// Read the fences a canonical delete or compress must carry.
   ///
-  /// Deleting the conversation you are currently viewing requires finalizing
-  /// its runtime session first: the gateway refuses to delete a live session
-  /// (4023 "cannot delete an active session" — an FK would trip on the
-  /// agent's next flush). The desktop does exactly this (close the runtime,
-  /// reset to a fresh draft, then delete), so we mirror it. Failures surface
-  /// through the status line and the returned flag — a delete that does
-  /// nothing with no explanation was the bug this replaces (the old code
-  /// guarded against the RUNTIME sid — a different id space that never
-  /// matches a stored key — and swallowed every error).
+  /// `persistence/sqlite/authority/_mutation.py` refuses a `delete` or
+  /// `compress` with no `expected_generation` as invalid_params, and both
+  /// counters move with every turn. The only read that reports them for a row
+  /// this app has not opened is a resume, which also names the physical target
+  /// the counters belong to. The attach is dropped immediately: this is a
+  /// fence read, not a switch.
+  Future<({String id, int generation, int revision})?> _readFences(
+      String storedId) async {
+    try {
+      final snap =
+          await _client.request('session.resume', {'session_id': storedId});
+      final id = (snap['session_id'] ?? storedId).toString();
+      final gen = (snap['execution_generation'] as num?)?.toInt();
+      final rev = (snap['revision'] as num?)?.toInt();
+      final sub = snap['subscription_id']?.toString();
+      if (sub != null && sub.isNotEmpty) {
+        try {
+          await _client.request('session.detach', {
+            'session_id': id,
+            'subscription_id': sub,
+            'end_reason': 'fence_read',
+          });
+        } catch (_) {}
+      }
+      if (gen == null) return null;
+      if (rev != null) _revisions[id] = rev;
+      return (id: id, generation: gen, revision: rev ?? 0);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Delete a stored session. [id] is the STORED session key (the roster
+  /// row's id). The write names the physical target a fresh resume resolves,
+  /// because the revision and generation fences live on that row.
+  ///
+  /// A canonical delete is a `session.mutate` and REQUIRES
+  /// `expected_generation`: without it the authority answers invalid_params
+  /// before it looks at anything else (measured against the live gateway on
+  /// 2026-12-01). So the fences are read with a resume first, the viewer is
+  /// detached (a live session is not deletable), and only then is the delete
+  /// committed. Every failure surfaces through the status line and the
+  /// returned flag.
   Future<bool> deleteSession(String id) async {
     if (_client.state != GwConnectionState.open) {
       _fail('Not connected');
@@ -3414,20 +3455,23 @@ class ChatStore extends ChangeNotifier {
     }
     final isViewing =
         id == _activeStoredSessionId || id == _activeSessionId;
-    final target = isViewing ? (_activeStoredSessionId ?? id) : id;
+    var target = isViewing ? (_activeSessionId ?? id) : id;
+    int? generation;
     if (isViewing) {
       final runtime = _activeSessionId;
       if (_canonical) {
-        // Refresh the revision fence right before the write. Admissions bump
-        // the session's runtime revision on every turn and the fence carries
-        // no way to read the current value otherwise, so a delete after a turn
-        // would be refused as revision_conflict and the row would survive.
+        // Refresh the revision and generation fences right before the write.
+        // Admissions bump both counters on every turn, so a delete after a
+        // turn would otherwise be refused as revision_conflict or
+        // stale_generation and the row would survive.
         final stored = _activeStoredSessionId;
         if (stored != null && stored.isNotEmpty) {
           try {
             await resumeSession(stored, silent: true);
           } catch (_) {}
         }
+        target = _activeSessionId ?? target;
+        generation = _execGen;
         // The authority's viewer close is `session.detach`, and it needs the
         // subscription this socket holds. A detached session is idle, which is
         // what makes the delete admissible.
@@ -3447,15 +3491,29 @@ class ChatStore extends ChangeNotifier {
         }
       } else if (runtime != null && runtime.isNotEmpty) {
         // Sidecar: finalize the runtime first; best-effort (a not-found close
-        // is fine — the delete RPC will say if the session is still live).
+        // is fine; the delete RPC will say if the session is still live).
         try {
           await _client.request('session.close', {'session_id': runtime});
         } catch (_) {}
       }
+    } else if (_canonical) {
+      // Not open here: read the row's fences (and its physical target id) with
+      // a resume that is detached immediately.
+      final fences = await _readFences(id);
+      if (fences == null) {
+        _fail('Could not delete: could not read that conversation');
+        if (!_disposed) notifyListeners();
+        return false;
+      }
+      target = fences.id;
+      generation = fences.generation;
     }
     try {
       if (_canonical) {
-        await _mutate('delete', const {}, sessionId: target, retryStale: false);
+        await _mutate('delete', const {},
+            sessionId: target,
+            expectedGeneration: generation,
+            retryStale: false);
       } else {
         await _client.request('session.delete', {'session_id': id});
       }
@@ -3546,13 +3604,34 @@ class ChatStore extends ChangeNotifier {
     }
     if (sid == null || sid.isEmpty) return null;
     try {
+      // A canonical compress is revision AND generation fenced: the authority
+      // refuses it without `expected_generation` (invalid_params), and a row
+      // this app has not opened has no known generation. Read the fences from
+      // a resume that is detached immediately.
+      int? generation;
+      if (_canonical) {
+        if (sid == _activeSessionId) {
+          generation = _execGen;
+        } else {
+          final fences = await _readFences(storedId ?? sid);
+          if (fences == null) {
+            _compressing = false;
+            return 'Could not read that conversation';
+          }
+          sid = fences.id;
+          generation = fences.generation;
+        }
+      }
       // Acknowledge BEFORE the request: session.compress blocks until the
       // rewrite is done, so a notice fired afterwards would look like a
       // second completion toast. The gateway's own `compressing` status
       // (4+ messages) can no longer double-announce: _compressing is now set.
       _announceCompressionStart();
       final res = _canonical
-          ? await _mutate('compress', const {}, sessionId: sid)
+          ? await _mutate('compress', const {},
+              sessionId: sid,
+              generation: sid == _activeSessionId,
+              expectedGeneration: generation)
           : await _client.request('session.compress', {'session_id': sid});
       final status = res['status']?.toString() ?? '';
       final locked = res['lock_held'] == true ||

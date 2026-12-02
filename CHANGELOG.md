@@ -1,3 +1,22 @@
+## 1.5.1
+
+### build 68
+- **Deleting a conversation works again.** A canonical delete must carry
+  `expected_generation`; the authority refuses a delete or compress without it
+  as invalid_params before it looks at the session at all. The app sent the
+  fence only for policy picks, so every delete (and every compress of a
+  conversation that was not open) was refused with that error. Verified
+  against the live gateway: the same delete without the fence answers
+  `invalid_params`, with the fence it answers `revision_conflict` when the
+  revision is wrong, and nothing is deleted on a refused fence.
+- **Deleting from the conversation list** now reads the row's revision and
+  generation first with a resume that is detached immediately, and names the
+  physical row those counters belong to. Deleting the open conversation
+  re-reads its fences and detaches before the write. A row that cannot be read
+  says so instead of failing with a bare parameter error.
+- **Compress** carries the same generation fence for the open conversation and
+  reads it first for a listed one.
+
 ## 1.5.0
 
 ### build 67

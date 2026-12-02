@@ -207,8 +207,56 @@ void main() {
         reason: 'a detach names the subscription, never the stored key');
     final (_, del) = gw.last('session.mutate');
     expect(del['operation'], 'delete');
+    expect(del['expected_generation'], 3,
+        reason: 'the authority refuses a delete without a generation fence as '
+            'invalid_params before it looks at the session');
+    expect(del['expected_revision'], 7);
     expect(store.messages, isEmpty,
         reason: 'the committed delete is what clears the screen');
+  });
+
+  testWidgets('deleting a row this app never opened reads its fences first',
+      (tester) async {
+    final gw = CGateway();
+    final store = await _open(gw);
+    // The fence read resolves a different physical row with its own counters.
+    gw.resumeReply = {
+      'session_id': 'rt-other',
+      'stored_session_id': 'other',
+      'subscription_id': 'sub-other',
+      'authority_epoch': 7,
+      'revision': 11,
+      'execution_generation': 5,
+      'messages': <Map<String, dynamic>>[],
+      'info': {'model': 'm'},
+    };
+
+    expect(await store.deleteSession('other'), isTrue);
+    final (_, fences) = gw.calls.firstWhere((c) =>
+        c.$1 == 'session.resume' && c.$2['session_id'] == 'other');
+    expect(fences['session_id'], 'other');
+    final (_, detach) = gw.last('session.detach');
+    expect(detach['session_id'], 'rt-other',
+        reason: 'the fence read attaches, so it must detach the same row');
+    final (_, del) = gw.last('session.mutate');
+    expect(del['session_id'], 'rt-other',
+        reason: 'the counters live on the physical row the resume resolved');
+    expect(del['expected_generation'], 5);
+    expect(del['expected_revision'], 11);
+    expect(store.activeSessionId, 'rt-r68',
+        reason: 'deleting another row must not close the open conversation');
+  });
+
+  testWidgets('compress for an open conversation carries a generation fence',
+      (tester) async {
+    final gw = CGateway();
+    final store = await _open(gw);
+
+    await store.compressSession();
+    final (_, compress) = gw.last('session.mutate');
+    expect(compress['operation'], 'compress');
+    expect(compress['expected_generation'], 3,
+        reason: 'compress is refused without a generation fence too');
   });
 
   testWidgets('a settled prompt clears a card answered elsewhere',
