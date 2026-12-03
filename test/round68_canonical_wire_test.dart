@@ -42,6 +42,10 @@ class CGateway extends GatewayClient {
   /// like a legacy sidecar.
   bool legacyCreate = false;
 
+  /// When set, the value `config.get key=show_reasoning` reports for the
+  /// session (the gateway's live-reasoning switch).
+  String? sessionShowReasoning;
+
   @override
   GwConnectionState get state => GwConnectionState.open;
   @override
@@ -74,6 +78,21 @@ class CGateway extends GatewayClient {
               'subscription_id': 'sub-new',
               'messages': <Map<String, dynamic>>[],
             },
+      'config.get' => params['key'] == 'show_reasoning' &&
+              sessionShowReasoning != null
+          ? {
+              'key': 'show_reasoning',
+              'value': sessionShowReasoning,
+              'scope': 'session',
+            }
+          : <String, dynamic>{},
+      'config.set' => params['key'] == 'show_reasoning'
+          ? {
+              'key': 'show_reasoning',
+              'value': params['value'],
+              'scope': 'session',
+            }
+          : <String, dynamic>{},
       'session.resume' => resumeReply,
       'session.active_list' => {
           'sessions': [
@@ -337,6 +356,51 @@ void main() {
     expect(del['session_id'], 'rt-other');
     expect(del['expected_generation'], 5);
     expect(del['expected_revision'], 11);
+  });
+
+  testWidgets('attaching turns on the session reasoning flag', (tester) async {
+    final gw = CGateway();
+    final store = await _open(gw);
+    final writes = gw.calls
+        .where((c) =>
+            c.$1 == 'config.set' && c.$2['key'] == 'show_reasoning')
+        .toList();
+    expect(writes, isNotEmpty,
+        reason: 'an app-created session is not a TUI/Desktop launch, so the '
+            'gateway leaves its live reasoning OFF and installs no sink');
+    final (_, last) = writes.last;
+    expect(last['session_id'], 'rt-r68',
+        reason: 'the flag is session-scoped and names the live session');
+    expect(last['value'], '1');
+    expect(store.showReasoning, isTrue);
+  });
+
+  testWidgets('the trace toggle writes the session show_reasoning flag',
+      (tester) async {
+    final gw = CGateway();
+    final store = await _open(gw);
+
+    await store.setReasoningDisplay(false);
+    final (_, off) = gw.last('config.set');
+    expect(off['key'], 'show_reasoning');
+    expect(off['value'], '0');
+    expect(store.showReasoning, isFalse);
+
+    await store.setReasoningDisplay(true);
+    final (_, on) = gw.last('config.set');
+    expect(on['value'], '1');
+    expect(store.showReasoning, isTrue);
+  });
+
+  testWidgets('a session flag of zero hides traces even when the profile shows',
+      (tester) async {
+    final gw = CGateway()..sessionShowReasoning = '0';
+    final store = await _open(gw);
+    store.resetModelConfigLoadedForTest();
+    await store.loadModelConfig();
+    expect(store.showReasoning, isFalse,
+        reason: 'the session flag is what the gateway turn actually reads; '
+            'the profile display default must not overrule it');
   });
 
   testWidgets('compress for an open conversation carries a generation fence',

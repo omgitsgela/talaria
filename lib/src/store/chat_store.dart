@@ -261,6 +261,46 @@ class ChatStore extends ChangeNotifier {
       _refusalReason(e) == 'unknown_method' ||
       e.message.startsWith('unknown method');
 
+  /// Mirror the app's trace-visibility toggle onto the SESSION.
+  ///
+  /// The gateway installs its reasoning sink, and therefore streams
+  /// `reasoning.delta`, only for a session whose `show_reasoning` flag is on;
+  /// with the flag unset it falls back to the launch source's default, which is
+  /// ON for a TUI/Desktop launch and OFF for a session the app created itself.
+  /// That is why a conversation started in the app streamed nothing live while
+  /// its durable rows still carried reasoning, and why the old `config.get
+  /// reasoning` read looked fine: `display` reports the profile's display
+  /// config, not this session's turn flag.
+  Future<void> _applySessionReasoningFlag(String sid) async {
+    if (!_canonical || sid.isEmpty) return;
+    final value = _showReasoning ? '1' : '0';
+    try {
+      await _client.request('config.set', {
+        'session_id': sid,
+        'key': 'show_reasoning',
+        'value': value,
+      });
+    } catch (_) {
+      // A gateway that does not serve the session flag keeps its own default.
+    }
+  }
+
+  /// Read the session's reasoning-display flag (canonical gateways only).
+  Future<void> _readSessionReasoningFlag() async {
+    final sid = _activeSessionId;
+    if (!_canonical || sid == null || sid.isEmpty) return;
+    try {
+      final res = await _client.request('config.get', {
+        'session_id': sid,
+        'key': 'show_reasoning',
+      });
+      final v = res['value']?.toString() ?? '';
+      if (v == '1' || v == '0') _setShowReasoning(v == '1');
+    } catch (_) {
+      // Best-effort; the app's own toggle remains authoritative locally.
+    }
+  }
+
   /// Run one canonical `session.mutate`.
   ///
   /// The revision fence is what makes a committed write replay-safe, and the
@@ -1158,6 +1198,7 @@ class ChatStore extends ChangeNotifier {
       // of the menu reflects whether traces are currently shown.
       final d = (res['display'] ?? '').toString();
       if (d.isNotEmpty) _setShowReasoning(d != 'hide');
+      await _readSessionReasoningFlag();
       final f = await _client.request('config.get', {
         'key': 'fast',
         'session_id': _activeSessionId ?? '',
@@ -1189,6 +1230,7 @@ class ChatStore extends ChangeNotifier {
       }
       final d = (res['display'] ?? '').toString();
       if (d.isNotEmpty) _setShowReasoning(d != 'hide');
+      await _readSessionReasoningFlag();
     } catch (_) {
       // Best-effort: the session.info echo keeps the effort mirror live too.
     }
@@ -1207,6 +1249,24 @@ class ChatStore extends ChangeNotifier {
   Future<String> setReasoningDisplay(bool show) async {
     _setShowReasoning(show);
     _notify();
+    if (_canonical && (_activeSessionId ?? '').isNotEmpty) {
+      // The canonical home for this switch is the SESSION flag the gateway's
+      // turn reads; `config.set reasoning` is the model-effort key there.
+      try {
+        final value = show ? '1' : '0';
+        final res = await _client.request('config.set', {
+          'session_id': _activeSessionId,
+          'key': 'show_reasoning',
+          'value': value,
+        });
+        final v = res['value']?.toString() ?? '';
+        if (v == '1' || v == '0') _setShowReasoning(v == '1');
+        _notify();
+        return _showReasoning ? 'show' : 'hide';
+      } catch (e) {
+        return _shortError(e);
+      }
+    }
     return configSet('reasoning', show ? 'show' : 'hide');
   }
 
@@ -1456,6 +1516,10 @@ class ChatStore extends ChangeNotifier {
       // and got `unknown_method` from a gateway that serves the authority.
       _noteSnapshot(res);
       _noteExecutionGeneration(res);
+      // An app-created session is not a TUI/Desktop launch, so the gateway's
+      // launch default for live reasoning is OFF. Make the session match this
+      // app's toggle or the turn installs no reasoning sink at all.
+      await _applySessionReasoningFlag(sid);
       _messages.clear();
       _transcriptEpoch++;
       _streaming = false;
@@ -3168,6 +3232,13 @@ class ChatStore extends ChangeNotifier {
       // snapshot is therefore retired here. Legacy event-only cards (never
       // carried a transport id) are left alone: their retirement channel is
       // the legacy expire event.
+      // Attaching is the point where the session's live-reasoning flag must
+      // match this app's toggle: the gateway streams `reasoning.delta` only
+      // for a session that has it on.
+      final liveSid = _activeSessionId;
+      if (liveSid != null && liveSid.isNotEmpty) {
+        await _applySessionReasoningFlag(liveSid);
+      }
       established = true;
       {
         final freshIds = <String>{

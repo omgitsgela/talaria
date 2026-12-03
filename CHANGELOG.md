@@ -1,3 +1,21 @@
+## 1.5.3
+
+### build 70
+- **Live reasoning streams again.** The gateway installs its reasoning sink,
+  and therefore emits `reasoning.delta`, only for a session whose
+  `show_reasoning` flag is on. With the flag unset it uses the launch source's
+  default, which is on for a TUI/Desktop launch and OFF for a session the app
+  created. Every conversation started in the app therefore ran with no
+  reasoning stream at all; the durable rows still carried reasoning, so traces
+  appeared after a reload and stayed blank live.
+- The app now mirrors its trace-visibility toggle onto the session on every
+  attach (create and resume), writes the same session flag when the Settings
+  switch changes, and reads the flag back when the model menu loads. The old
+  read only saw the profile's display default, never the session's turn flag.
+- Verified with a controlled pair of turns on the live gateway, same session
+  and prompt: flag off produced zero reasoning deltas; flag on produced 57
+  chunks and 197 characters of live reasoning.
+
 ## 1.5.2
 
 ### build 69
