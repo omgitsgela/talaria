@@ -4333,6 +4333,61 @@ class ChatStore extends ChangeNotifier {
   /// Alias-expansion depth guard (a misconfigured alias loop must not spin).
   int _aliasDepth = 0;
 
+  /// Inject [text] into the RUNNING turn through the gateway's own steer verb.
+  ///
+  /// `session.steer` is fenced by the execution generation of the live claim;
+  /// a missing or stale generation is refused before anything is delivered.
+  /// A plain mid-turn `prompt.submit` is NOT a steer: the gateway applies the
+  /// profile's busy mode (default `interrupt`, which falls back to a QUEUE when
+  /// the model cannot redirect), so the text runs after the turn and /steer
+  /// looks like it was queued.
+  ///
+  /// Returns 'steered', 'rejected' (nothing live could take it) or
+  /// 'unsupported' (this gateway has no steer verb). Never throws.
+  Future<String> _steerRunning(String text) async {
+    if (!_canonical) return 'unsupported';
+    final sid = _activeSessionId;
+    if (sid == null || sid.isEmpty) return 'unsupported';
+    final stored = _activeStoredSessionId ?? sid;
+    if (_execGen == null) await resumeSession(stored, silent: true);
+
+    Future<Map<String, dynamic>> attempt(int generation) =>
+        _client.request('session.steer', {
+          'session_id': sid,
+          'text': text,
+          'execution_generation': generation,
+        });
+    String outcome(Map<String, dynamic> res) =>
+        (res['status'] ?? '').toString() == 'queued' ? 'steered' : 'rejected';
+    String refused(GatewayError e) {
+      final reason = _refusalReason(e);
+      if (reason == 'unknown_method' || reason == 'unsupported_control') {
+        return 'unsupported';
+      }
+      return 'rejected';
+    }
+
+    try {
+      final generation = _execGen;
+      if (generation == null) return 'rejected';
+      return outcome(await attempt(generation));
+    } on GatewayError catch (e) {
+      if (_refusalReason(e) != 'stale_generation') return refused(e);
+      // The claim advanced since the last snapshot. Re-read it ONCE, then send
+      // the steer against the generation that is actually running.
+      await resumeSession(stored, silent: true);
+      final generation = _execGen;
+      if (generation == null) return 'rejected';
+      try {
+        return outcome(await attempt(generation));
+      } on GatewayError catch (e2) {
+        return refused(e2);
+      }
+    } catch (_) {
+      return 'rejected';
+    }
+  }
+
   /// Handle the client-side slash commands locally.
   ///
   /// The gateway refuses these for a shared session on purpose
@@ -4364,25 +4419,33 @@ class ChatStore extends ChangeNotifier {
           return const SlashDispatch(
               type: 'exec', output: 'Usage: /steer <message>');
         }
-        // A steer is not a slash command on a shared session (the gateway
-        // refuses it): it is a prompt submitted WHILE the turn runs, which the
-        // gateway delivers as steered, redirected or queued according to the
-        // session's busy mode. Send it with no queue flag so it stays a live
-        // correction.
-        final wasStreaming = _streaming;
-        final ok = await send(arg);
-        if (!ok) {
+        if (!_streaming) {
+          final ok = await send(arg);
           return SlashDispatch(
               type: 'exec',
-              output: statusLine.isEmpty
-                  ? 'Could not send that message'
-                  : statusLine);
+              output: ok
+                  ? 'No turn was running; sent as the next turn.'
+                  : (statusLine.isEmpty
+                      ? 'Could not send that message'
+                      : statusLine));
         }
+        // A running turn takes a correction through the gateway's steer verb,
+        // never as a queued prompt: the busy path would queue it after the
+        // turn whenever the model cannot redirect, which is what made /steer
+        // look like it was queuing messages.
+        final outcome = await _steerRunning(arg);
+        if (outcome == 'steered') {
+          return const SlashDispatch(
+              type: 'exec', output: 'Steered into the running turn.');
+        }
+        // Nothing live could take it: hold it for after this turn, never as a
+        // second live correction.
+        enqueuePrompt(arg);
         return SlashDispatch(
             type: 'exec',
-            output: wasStreaming
-                ? 'Sent to the running turn.'
-                : 'No turn was running; sent as the next turn.');
+            output: outcome == 'unsupported'
+                ? 'This gateway cannot steer a running turn; queued for after it.'
+                : 'The running turn could not take a steer; queued for after it.');
       case '/queue':
       case '/q':
         if (arg.isEmpty) {

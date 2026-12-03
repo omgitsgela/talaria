@@ -1,3 +1,23 @@
+## 1.5.7
+
+### build 74
+- **`/steer` now actually steers.** 1.5.6 sent the text as a plain mid-turn
+  prompt, which was wrong: the gateway applies the profile's busy mode to a
+  busy prompt (`interrupt` by default), and when the model cannot redirect that
+  falls back to QUEUEING the text for after the turn. That is exactly the
+  behaviour reported: messages waiting until the turn ended.
+- The app now uses the gateway's own correction verb, `session.steer`, fenced
+  by the execution generation of the live claim. If the generation went stale,
+  it re-reads the session once and retries against the generation actually
+  running. An accepted steer answers `Steered into the running turn.`
+- When nothing live can take the correction (a rejected steer, or a sidecar
+  without the verb), the text is held in the app's editable queue and the
+  result says so instead of pretending it landed.
+- Verified on the live gateway: `session.steer` with the running claim's
+  generation answered `{status: queued}` (accepted into the steer buffer); the
+  same call with a stale generation answered `stale_generation`; a missing
+  generation answered `invalid_params`.
+
 ## 1.5.6
 
 ### build 73

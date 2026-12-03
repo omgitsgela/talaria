@@ -51,6 +51,17 @@ class CGateway extends GatewayClient {
   bool refuseSlash = false;
   String? slashDetail;
 
+  /// The generation the live claim reports for `session.steer` (the snapshot
+  /// says 3; admitting a turn advances it).
+  int steeringGeneration = 3;
+
+  /// 'queued' = accepted into the steer buffer (the wire's word for a landed
+  /// steer), 'rejected' = nothing live could take it.
+  String steerStatus = 'queued';
+
+  /// When true, the gateway does not serve `session.steer` (a sidecar).
+  bool steerUnsupported = false;
+
   @override
   GwConnectionState get state => GwConnectionState.open;
   @override
@@ -77,6 +88,24 @@ class CGateway extends GatewayClient {
             if (slashDetail != null) 'detail': slashDetail,
           },
           method: method);
+    }
+    if (method == 'session.steer') {
+      if (steerUnsupported) {
+        throw GatewayError('unknown method: session.steer',
+            code: -32601, data: {'reason': 'unknown_method'}, method: method);
+      }
+      if (params['execution_generation'] != steeringGeneration) {
+        throw GatewayError('stale_generation',
+            code: 4001,
+            data: {'reason': 'stale_generation'},
+            method: method);
+      }
+      return {
+        'status': steerStatus,
+        'text': params['text'],
+        'execution_generation': steeringGeneration,
+        'authority_epoch': 7,
+      };
     }
     if (method == 'session.list' && legacyRoster && params.containsKey('scope')) {
       throw GatewayError('invalid_params',
@@ -470,27 +499,73 @@ void main() {
             'only slash.exec traffic is the goal-status read');
   });
 
-  testWidgets('/steer submits the text mid-turn instead of asking the gateway',
+  testWidgets('/steer uses the session steer verb with its live generation',
       (tester) async {
     final gw = CGateway();
     final store = await _open(gw);
     await store.send('a turn is already running');
-    final before = gw.calls.where((c) => c.$1 == 'prompt.submit').length;
 
     final d = await store.execSlashDispatch('/steer focus on the depth');
 
-    final submits = gw.calls.where((c) => c.$1 == 'prompt.submit').toList();
-    expect(submits, hasLength(before + 1),
-        reason: 'a steer is a mid-turn prompt; the gateway refuses /steer');
-    final (_, steer) = submits.last;
+    final (_, steer) = gw.last('session.steer');
     expect(steer['text'], 'focus on the depth');
-    expect(steer.containsKey('queued'), isFalse,
-        reason: 'a steer is a live correction, never a queued follow-up');
-    expect(d.output, isNotEmpty);
-    final leaked = gw.calls.where((c) =>
-        c.$1 == 'slash.exec' &&
-        (c.$2['command'] ?? '').toString().startsWith('/steer'));
-    expect(leaked, isEmpty);
+    expect(steer['execution_generation'], 3,
+        reason: 'the steer is fenced by the live claim, not by a snapshot '
+            'taken before the turn');
+    expect(d.output.toLowerCase(), contains('steered'));
+    expect(
+        gw.calls.where((c) => c.$1 == 'prompt.submit'),
+        hasLength(1),
+        reason: 'only the original turn is a prompt; the steer is NOT sent as '
+            'a queued follow-up (the busy path would run it after the turn)');
+  });
+
+  testWidgets('a stale steer generation is re-read once and then lands',
+      (tester) async {
+    final gw = CGateway();
+    final store = await _open(gw);
+    await store.send('a turn is already running');
+    // The claim advanced behind the app, exactly as admitting a turn does.
+    gw.steeringGeneration = 4;
+    gw.resumeReply = {
+      ...gw.resumeReply,
+      'execution_generation': 4,
+    };
+
+    final d = await store.execSlashDispatch('/steer focus');
+
+    final steers =
+        gw.calls.where((c) => c.$1 == 'session.steer').toList();
+    expect(steers, hasLength(2), reason: 'one refusal, one retry');
+    expect(steers.first.$2['execution_generation'], 3);
+    expect(steers.last.$2['execution_generation'], 4);
+    expect(d.output.toLowerCase(), contains('steered'));
+  });
+
+  testWidgets('a steer nothing live can take is held for after the turn',
+      (tester) async {
+    final gw = CGateway()..steerStatus = 'rejected';
+    final store = await _open(gw);
+    await store.send('a turn is already running');
+
+    final d = await store.execSlashDispatch('/steer focus');
+
+    expect(store.queuedPrompts.map((q) => q.text), contains('focus'),
+        reason: 'a refused steer must still reach the queue, never vanish');
+    expect(d.output.toLowerCase(), contains('queued'));
+    expect(gw.calls.where((c) => c.$1 == 'prompt.submit'), hasLength(1));
+  });
+
+  testWidgets('a sidecar without the steer verb queues the message',
+      (tester) async {
+    final gw = CGateway()..steerUnsupported = true;
+    final store = await _open(gw);
+    await store.send('a turn is already running');
+
+    final d = await store.execSlashDispatch('/steer focus');
+
+    expect(d.output.toLowerCase(), contains('cannot steer'));
+    expect(store.queuedPrompts.map((q) => q.text), contains('focus'));
   });
 
   testWidgets('a refused terminal command explains itself', (tester) async {

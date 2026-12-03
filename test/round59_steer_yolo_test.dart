@@ -130,29 +130,19 @@ void main() {
 
   group('/steer feedback is consistent across all three gateway outcomes',
       () {
-    test('running steer: the text reaches the running turn and says so',
+    test('running steer on a sidecar keeps the text in the app queue',
         () async {
-      // A steer is a prompt submitted while the turn runs; the durable ack is
-      // an admission (`status: queued`), so the app must not claim more than
-      // "sent to the running turn" — the gateway decides steer/redirect/queue
-      // from the session's busy mode.
+      // This fake has no subscription/authority epoch, so it is a sidecar:
+      // `session.steer` is not served there. The message must still survive,
+      // held for after the turn, and the user must be told why.
       final (gw, store) = await _open();
       await store.send('a turn is already running');
-      gw.submitStatus = 'queued';
       final d = await store.execSlashDispatch('/steer hi');
-      expect(d.isExec, isTrue);
-      expect(d.display.toLowerCase(), contains('running turn'));
-      expect(
-          gw.calls
-              .where((c) =>
-                  c.$1 == 'prompt.submit' && c.$2['text'] == 'hi')
-              .length,
-          1,
-          reason: 'the steer text goes to the gateway as a prompt');
+      expect(store.queuedPrompts.map((q) => q.text), contains('hi'));
+      expect(d.display.toLowerCase(), contains('cannot steer'));
     });
 
-    test('idle steer: the "sent as next turn" line is NOT swallowed',
-        () async {
+    test('idle steer sends the text as the next turn', () async {
       final (gw, store) = await _open();
       final submittedBefore = gw.calls
           .where((c) => c.$1 == 'prompt.submit')
