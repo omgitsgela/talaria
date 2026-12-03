@@ -43,6 +43,10 @@ class SGateway extends GatewayClient {
   /// What `/steer <arg>` answers, to drive each real outcome in turn.
   Map<String, dynamic> steerReply = {'type': 'exec', 'output': 'steered ok'};
 
+  /// Status the gateway returns for a prompt submitted while a turn runs
+  /// (steered / redirected / queued), and `streaming` for a fresh turn.
+  String submitStatus = 'streaming';
+
   @override
   GwConnectionState get state => GwConnectionState.open;
   @override
@@ -79,7 +83,7 @@ class SGateway extends GatewayClient {
           _ => {'value': ''},
         },
       'config.get' => {'value': yoloFlag ? '1' : '0'},
-      'prompt.submit' => {'status': 'streaming'},
+      'prompt.submit' => {'status': submitStatus},
       'session.usage' => {'context_used': 1, 'context_max': 2},
       _ => <String, dynamic>{},
     };
@@ -126,55 +130,52 @@ void main() {
 
   group('/steer feedback is consistent across all three gateway outcomes',
       () {
-    test('running steer: the exec line is returned for the UI to surface',
+    test('running steer: the text reaches the running turn and says so',
         () async {
-      // Contract anchor: the exec-type steer answer keeps its display text
-      // end-to-end (home_screen snackbars exec-type dispatches already).
+      // A steer is a prompt submitted while the turn runs; the durable ack is
+      // an admission (`status: queued`), so the app must not claim more than
+      // "sent to the running turn" — the gateway decides steer/redirect/queue
+      // from the session's busy mode.
       final (gw, store) = await _open();
-      gw.steerReply = {
-        'type': 'exec',
-        'output': '⏩ Steer queued — arrives after the next tool call: hi'
-      };
+      await store.send('a turn is already running');
+      gw.submitStatus = 'queued';
       final d = await store.execSlashDispatch('/steer hi');
       expect(d.isExec, isTrue);
-      expect(d.display, contains('Steer queued'));
+      expect(d.display.toLowerCase(), contains('running turn'));
+      expect(
+          gw.calls
+              .where((c) =>
+                  c.$1 == 'prompt.submit' && c.$2['text'] == 'hi')
+              .length,
+          1,
+          reason: 'the steer text goes to the gateway as a prompt');
     });
 
-    test('idle steer: the "sent as next turn" notice is NOT swallowed',
+    test('idle steer: the "sent as next turn" line is NOT swallowed',
         () async {
       final (gw, store) = await _open();
-      final notices = <String>[];
-      store.notices.listen(notices.add);
-      gw.steerReply = {
-        'type': 'send',
-        'message': 'focus on X',
-        'notice': 'No agent running; sent as next turn: focus on X',
-      };
       final submittedBefore = gw.calls
           .where((c) => c.$1 == 'prompt.submit')
           .length; // resume doesn't submit
-      await store.execSlashDispatch('/steer focus on X');
+      final d = await store.execSlashDispatch('/steer focus on X');
       expect(
           gw.calls
               .where((c) => c.$1 == 'prompt.submit')
               .length,
           greaterThan(submittedBefore),
           reason: 'the idle path still sends the message');
-      expect(notices, contains(contains('sent as next turn')),
+      expect(d.display.toLowerCase(), contains('sent as the next turn'),
           reason: 'and the user is TOLD which path happened — that is what '
               'made /steer feel inconsistent: same command, silent feedback');
     });
 
-    test('refused steer: bare send still submits without a phantom notice',
-        () async {
+    test('bare steer explains its usage and sends nothing', () async {
       final (gw, store) = await _open();
-      final notices = <String>[];
-      store.notices.listen(notices.add);
-      gw.steerReply = {'type': 'send', 'message': 'focus on X'};
-      await store.execSlashDispatch('/steer focus on X');
-      expect(gw.calls.where((c) => c.$1 == 'prompt.submit'), isNotEmpty);
-      expect(notices, isEmpty,
-          reason: 'nothing to report when the gateway reported nothing');
+      final before = gw.calls.where((c) => c.$1 == 'prompt.submit').length;
+      final d = await store.execSlashDispatch('/steer');
+      expect(d.display.toLowerCase(), contains('usage'));
+      expect(gw.calls.where((c) => c.$1 == 'prompt.submit').length, before,
+          reason: 'nothing to steer with');
     });
   });
 

@@ -470,6 +470,29 @@ void main() {
             'only slash.exec traffic is the goal-status read');
   });
 
+  testWidgets('/steer submits the text mid-turn instead of asking the gateway',
+      (tester) async {
+    final gw = CGateway();
+    final store = await _open(gw);
+    await store.send('a turn is already running');
+    final before = gw.calls.where((c) => c.$1 == 'prompt.submit').length;
+
+    final d = await store.execSlashDispatch('/steer focus on the depth');
+
+    final submits = gw.calls.where((c) => c.$1 == 'prompt.submit').toList();
+    expect(submits, hasLength(before + 1),
+        reason: 'a steer is a mid-turn prompt; the gateway refuses /steer');
+    final (_, steer) = submits.last;
+    expect(steer['text'], 'focus on the depth');
+    expect(steer.containsKey('queued'), isFalse,
+        reason: 'a steer is a live correction, never a queued follow-up');
+    expect(d.output, isNotEmpty);
+    final leaked = gw.calls.where((c) =>
+        c.$1 == 'slash.exec' &&
+        (c.$2['command'] ?? '').toString().startsWith('/steer'));
+    expect(leaked, isEmpty);
+  });
+
   testWidgets('a refused terminal command explains itself', (tester) async {
     final gw = CGateway()
       ..refuseSlash = true

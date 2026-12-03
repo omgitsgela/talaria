@@ -4359,6 +4359,30 @@ class ChatStore extends ChangeNotifier {
       case '/compress':
         final msg = await compressSession();
         return SlashDispatch(type: 'exec', output: msg ?? 'Compressed.');
+      case '/steer':
+        if (arg.isEmpty) {
+          return const SlashDispatch(
+              type: 'exec', output: 'Usage: /steer <message>');
+        }
+        // A steer is not a slash command on a shared session (the gateway
+        // refuses it): it is a prompt submitted WHILE the turn runs, which the
+        // gateway delivers as steered, redirected or queued according to the
+        // session's busy mode. Send it with no queue flag so it stays a live
+        // correction.
+        final wasStreaming = _streaming;
+        final ok = await send(arg);
+        if (!ok) {
+          return SlashDispatch(
+              type: 'exec',
+              output: statusLine.isEmpty
+                  ? 'Could not send that message'
+                  : statusLine);
+        }
+        return SlashDispatch(
+            type: 'exec',
+            output: wasStreaming
+                ? 'Sent to the running turn.'
+                : 'No turn was running; sent as the next turn.');
       case '/queue':
       case '/q':
         if (arg.isEmpty) {

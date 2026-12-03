@@ -1,3 +1,15 @@
+## 1.5.6
+
+### build 73
+- **`/steer` works.** The gateway refuses `/steer` through `slash.exec` in
+  every state; I confirmed it idle and again with a turn actually running. A
+  steer on a gateway session is a prompt submitted while the turn runs, so the
+  app now sends it that way. The durable acknowledgement is an admission, not
+  an outcome, so the app says "Sent to the running turn." rather than claiming
+  a steer the gateway may have delivered as a redirect or a queue. With no turn
+  running it says so and sends the text as the next turn.
+- `/steer` with no argument explains its usage and sends nothing.
+
 ## 1.5.5
 
 ### build 72
