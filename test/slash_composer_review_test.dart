@@ -176,13 +176,14 @@ void main() {
     (tester) async {
       final (store, gw) = await _pumpHome(tester, responses: {
         'session.create': {'session_id': 'live-draft'},
-        'slash.exec': {'output': 'Model: gpt-5'},
+        'slash.exec': {'output': 'Gateway: online'},
       });
 
       // No resume / no most_recent → activeSessionId is null (draft).
       expect(store.activeSessionId, isNull);
 
-      await tester.enterText(find.byType(TextField), '/model');
+      // /status runs on the gateway; /model is handled inside the app now.
+      await tester.enterText(find.byType(TextField), '/status');
       await tester.pump();
 
       await tester.tap(find.byTooltip('Send'));

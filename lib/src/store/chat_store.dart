@@ -4333,6 +4333,77 @@ class ChatStore extends ChangeNotifier {
   /// Alias-expansion depth guard (a misconfigured alias loop must not spin).
   int _aliasDepth = 0;
 
+  /// Handle the client-side slash commands locally.
+  ///
+  /// The gateway refuses these for a shared session on purpose
+  /// (`unsupported_command`): `/new`, `/reset`, `/stop`, `/compact`, `/model`,
+  /// `/queue`, `/clear` and `/exit` act on the viewer, not on the session's
+  /// agent. Returns null for a command the gateway should run.
+  Future<SlashDispatch?> _localSlash(String cmd) async {
+    final trimmed = cmd.trim();
+    final head = trimmed.split(RegExp(r'\s+')).first.toLowerCase();
+    final arg = trimmed.length > head.length
+        ? trimmed.substring(head.length).trim()
+        : '';
+    switch (head) {
+      case '/new':
+      case '/reset':
+        await createSession();
+        return const SlashDispatch(type: 'exec', output: '');
+      case '/stop':
+        final stopped = await interrupt();
+        return SlashDispatch(
+            type: 'exec',
+            output: stopped ? 'Stopped.' : 'Nothing is running.');
+      case '/compact':
+      case '/compress':
+        final msg = await compressSession();
+        return SlashDispatch(type: 'exec', output: msg ?? 'Compressed.');
+      case '/queue':
+      case '/q':
+        if (arg.isEmpty) {
+          return const SlashDispatch(
+              type: 'exec', output: 'Usage: /queue <message>');
+        }
+        // Held in the app's editable queue (round 41): it runs after the
+        // current turn with `queued: true`, never as a live correction.
+        enqueuePrompt(arg);
+        return const SlashDispatch(type: 'exec', output: 'Queued.');
+      case '/model':
+        if (arg.isEmpty) {
+          return const SlashDispatch(
+              type: 'exec',
+              output: 'Open Settings to pick a model for this conversation.');
+        }
+        final r = await setModel(arg);
+        return SlashDispatch(type: 'exec', output: r.message);
+      case '/clear':
+        return const SlashDispatch(
+            type: 'exec', output: 'Use /new to start a fresh conversation.');
+      case '/exit':
+      case '/quit':
+        return const SlashDispatch(
+            type: 'exec', output: 'Close the app to exit.');
+      default:
+        return null;
+    }
+  }
+
+  /// A slash refusal in words a person can act on.
+  ///
+  /// `unsupported_command` means the command is terminal-only or client-local;
+  /// the gateway may attach the exact replacement (`data.detail`). A bare
+  /// "slash.exec: unsupported_command" told the user nothing.
+  String _slashError(GatewayError e) {
+    if (_refusalReason(e) == 'unsupported_command') {
+      final d = e.data;
+      final detail = d is Map ? (d['detail'] ?? '').toString() : '';
+      if (detail.isNotEmpty) return detail;
+      return 'That command runs in the Hermes terminal, not in this app.';
+    }
+    return _shortError(e);
+  }
+
   /// Execute a slash command AND apply the directive it returns.
   ///
   /// `slash.exec` answers plain `{output: ...}` for worker-executed commands,
@@ -4352,6 +4423,13 @@ class ChatStore extends ChangeNotifier {
       return SlashDispatch(type: 'exec',
           output: cmd.isEmpty ? '' : 'No active session');
     }
+    // Commands that act on the CLIENT, not the session. A shared gateway
+    // session refuses these by design (`unsupported_command`): opening a
+    // conversation, stopping the local view, compressing this session or
+    // picking its model are the app's job. Sending them through `slash.exec`
+    // is what showed the bare unsupported-command error.
+    final local = await _localSlash(cmd);
+    if (local != null) return local;
     // /yolo never goes through the slash worker. The worker's toggle lives in
     // ITS process, and nothing verified the live session's flag afterwards —
     // the banner only moved if an unrelated session.info happened to arrive,
@@ -4372,6 +4450,8 @@ class ChatStore extends ChangeNotifier {
     try {
       res = await _client
           .request('slash.exec', {'session_id': sid, 'command': cmd});
+    } on GatewayError catch (e) {
+      return SlashDispatch(type: 'exec', output: _slashError(e));
     } catch (e) {
       return SlashDispatch(type: 'exec', output: _shortError(e));
     }

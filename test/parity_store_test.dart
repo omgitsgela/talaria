@@ -254,15 +254,16 @@ void main() {
 
   test('execSlash posts slash.exec with session + command', () async {
     final gw = ParityGateway();
-    gw.responses['slash.exec'] = {'output': 'Compacted 12 messages'};
+    gw.responses['slash.exec'] = {'output': 'Hermes Commands'};
     final store = ChatStore(config: config, client: gw);
     addTearDown(store.dispose);
     await store.resumeSession('a');
-    final out = await store.execSlash('/compress');
+    // /help runs on the gateway; /compress is handled inside the app now.
+    final out = await store.execSlash('/help');
     final c = gw.callFor('slash.exec')!;
     expect(c.$2['session_id'], 'live-a');
-    expect(c.$2['command'], '/compress');
-    expect(out, 'Compacted 12 messages');
+    expect(c.$2['command'], '/help');
+    expect(out, 'Hermes Commands');
   });
 
   test('execSlash with no active session returns a guard message', () async {

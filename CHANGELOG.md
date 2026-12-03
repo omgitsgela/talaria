@@ -1,3 +1,22 @@
+## 1.5.5
+
+### build 72
+- **Slash commands the app should run itself no longer bounce.** A shared
+  gateway session refuses `/new`, `/reset`, `/stop`, `/compact`, `/compress`,
+  `/queue`, `/model`, `/clear`, `/exit` and `/quit` by design, so the app was
+  showing the bare `unsupported_command` error for all of them. They now act
+  locally: `/new` and `/reset` open a conversation, `/stop` interrupts,
+  `/compact` and `/compress` compress, `/queue` (and `/q`) holds the message in
+  the editable queue, `/model` opens the model picker or switches with an
+  argument, and `/clear`, `/exit`, `/quit` explain what to do instead.
+- **Refusals explain themselves.** When a terminal-only command is refused, the
+  app shows the gateway's own replacement hint (`Run hermes backup --quick in a
+  terminal.`) or a plain "that command runs in the Hermes terminal" instead of
+  `slash.exec: unsupported_command`.
+- Verified against the live gateway: `/help`, `/status`, `/reasoning high`,
+  `/goal status`, `/usage`, `/context`, `/skills`, `/toolsets` and `/title`
+  still run server-side; the ten above are exactly the refused set.
+
 ## 1.5.4
 
 ### build 71

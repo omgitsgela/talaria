@@ -46,6 +46,11 @@ class CGateway extends GatewayClient {
   /// session (the gateway's live-reasoning switch).
   String? sessionShowReasoning;
 
+  /// When true, `slash.exec` refuses as `unsupported_command` (the verdict a
+  /// shared session gives a client-local command), carrying [slashDetail].
+  bool refuseSlash = false;
+  String? slashDetail;
+
   @override
   GwConnectionState get state => GwConnectionState.open;
   @override
@@ -63,6 +68,15 @@ class CGateway extends GatewayClient {
       throw GatewayError('unknown method: session.delete - not available on '
           'this Hermes backend',
           code: -32601, data: {'reason': 'unknown_method'}, method: method);
+    }
+    if (method == 'slash.exec' && refuseSlash) {
+      throw GatewayError('unsupported_command',
+          code: 4001,
+          data: {
+            'reason': 'unsupported_command',
+            if (slashDetail != null) 'detail': slashDetail,
+          },
+          method: method);
     }
     if (method == 'session.list' && legacyRoster && params.containsKey('scope')) {
       throw GatewayError('invalid_params',
@@ -417,6 +431,58 @@ void main() {
     expect(store.showReasoning, isFalse,
         reason: 'the session flag is what the gateway turn actually reads; '
             'the profile display default must not overrule it');
+  });
+
+  testWidgets('/new, /stop and /queue act locally instead of being refused',
+      (tester) async {
+    final gw = CGateway();
+    final store = await _open(gw);
+    final createsBefore =
+        gw.calls.where((c) => c.$1 == 'session.create').length;
+
+    final newD = await store.execSlashDispatch('/new');
+    expect(newD.output, isEmpty);
+    expect(gw.calls.where((c) => c.$1 == 'session.create').length,
+        createsBefore + 1,
+        reason: '/new opens a conversation; the gateway refuses it by design');
+
+    await store.execSlashDispatch('/stop');
+    expect(gw.calls.any((c) => c.$1 == 'session.interrupt'), isTrue,
+        reason: '/stop is the local Stop button, not a slash command');
+
+    await store.execSlashDispatch('/queue hello world');
+    final (_, submit) = gw.last('prompt.submit');
+    expect(submit['text'], 'hello world');
+
+    final modelD = await store.execSlashDispatch('/model');
+    expect(modelD.output, isNotEmpty,
+        reason: 'bare /model points at Settings instead of being refused');
+    final leaked = gw.calls.where((c) {
+      if (c.$1 != 'slash.exec') return false;
+      final cmd = (c.$2['command'] ?? '').toString();
+      return cmd.startsWith('/new') ||
+          cmd.startsWith('/stop') ||
+          cmd.startsWith('/queue') ||
+          cmd.startsWith('/model');
+    });
+    expect(leaked, isEmpty,
+        reason: 'none of these should reach the gateway slash worker; the '
+            'only slash.exec traffic is the goal-status read');
+  });
+
+  testWidgets('a refused terminal command explains itself', (tester) async {
+    final gw = CGateway()
+      ..refuseSlash = true
+      ..slashDetail = 'Run `hermes backup --quick` in a terminal.';
+    final store = await _open(gw);
+    final d = await store.execSlashDispatch('/snapshot');
+    expect(d.output, 'Run `hermes backup --quick` in a terminal.',
+        reason: 'the gateway attaches the exact replacement; show it');
+
+    gw.slashDetail = null;
+    final plain = await store.execSlashDispatch('/hatch');
+    expect(plain.output, isNot(contains('slash.exec')));
+    expect(plain.output, contains('terminal'));
   });
 
   testWidgets('compress for an open conversation carries a generation fence',

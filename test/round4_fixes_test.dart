@@ -151,7 +151,7 @@ void main() {
 
   // ── Issue 4: mid-turn slash dispatch (/queue, /steer, …) ─────────────
 
-  test('/queue is a structured send: prompt.submit carries the message',
+  test('/steer is a structured send: prompt.submit carries the message',
       () async {
     final gw = R4Gateway();
     gw.responses['slash.exec'] = {
@@ -163,20 +163,20 @@ void main() {
     addTearDown(store.dispose);
     await store.connect();
 
-    final d = await store.execSlashDispatch('/queue focus on the tests');
+    final d = await store.execSlashDispatch('/steer focus on the tests');
     expect(d.type, 'send');
 
     // The app must ACT on the directive — the old code only read
     // res['output'] (empty) and silently did nothing.
     final submit = gw.callFor('prompt.submit');
     expect(submit, isNotNull,
-        reason: '/queue must submit its message mid-turn');
+        reason: '/steer must submit its message mid-turn');
     expect(submit!.$2['text'], 'focus on the tests');
 
     // Regression: this Dart SDK allows switch-case fallthrough without an
-    // error. If the 'send' case falls into 'prefill', the queued message
+    // error. If the 'send' case falls into 'prefill', the steered message
     // would ALSO be stashed back into the composer and reappear as editable
-    // text after /queue — so a send-type directive must never leave a
+    // text after /steer — so a send-type directive must never leave a
     // composer prefill behind.
     expect(store.takeComposerPrefill(), isNull,
         reason: 'a send directive must not fall through into the prefill case');
