@@ -1,3 +1,12 @@
+## 1.5.4
+
+### build 71
+- **Spinner status no longer lands in the trace.** On a canonical gateway
+  `thinking.delta` is the classic CLI's status line ("(ｧ'ω') pondering..."), not
+  model reasoning; appending it put status words at the top of every live
+  trace. The app now ignores it on a canonical gateway and keeps the legacy
+  reading for sidecars, where that channel really did carry reasoning.
+
 ## 1.5.3
 
 ### build 70

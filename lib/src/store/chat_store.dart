@@ -2157,6 +2157,17 @@ class ChatStore extends ChangeNotifier {
         }
         break;
       case 'thinking.delta':
+        // A LEGACY sidecar's thinking channel carried the model's reasoning.
+        // On a canonical gateway it is the classic CLI's spinner line
+        // (`thinking_callback`: "<kaomoji> pondering..." , and "" to clear),
+        // so appending it would litter the trace with status words; the real
+        // stream arrives as `reasoning.delta`.
+        if (isActive && !_canonical) {
+          final m = _ensureAssistantTail();
+          m.appendReasoning(ev.text);
+          m.effectiveReasoning = _showReasoning ? m.reasoning : '';
+        }
+        break;
       case 'reasoning.delta':
       case 'reasoning.available':
         // `reasoning.available` is the whole block for providers that do not

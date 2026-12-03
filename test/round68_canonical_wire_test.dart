@@ -358,6 +358,22 @@ void main() {
     expect(del['expected_revision'], 11);
   });
 
+  testWidgets('a canonical gateway never appends the spinner to the trace',
+      (tester) async {
+    final gw = CGateway();
+    final store = await _open(gw);
+
+    gw.emit('message.start', const {});
+    gw.emit('thinking.delta', {'text': '(ｧ\'ω\') pondering...'});
+    gw.emit('reasoning.delta', {'text': 'real thought'});
+    await tester.pump();
+
+    final m = store.messages.lastWhere((m) => m.role == 'assistant');
+    expect(m.reasoning, 'real thought',
+        reason: 'thinking.delta is the CLI spinner on this gateway, not the '
+            'model reasoning stream');
+  });
+
   testWidgets('attaching turns on the session reasoning flag', (tester) async {
     final gw = CGateway();
     final store = await _open(gw);
