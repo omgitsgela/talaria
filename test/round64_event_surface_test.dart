@@ -17,13 +17,18 @@ import 'package:talaria/src/store/chat_store.dart';
 /// never learn.
 ///
 /// Deliberately NOT handled (and asserted nowhere, by design): skin.changed,
-/// tip.show, pane.reveal, preview.*, pet.*, moa.*, agent.terminal.output,
-/// terminal.close, browser.progress, voice.partial/status/interrupted,
-/// wake.detected, cron/platforms/projects/pairing.changed, groups.changed,
+/// tip.show, pane.reveal, preview.*, pet.*, moa.*, browser.progress,
+/// voice.partial/status/interrupted, wake.detected,
+/// cron/platforms/projects/pairing.changed, groups.changed,
 /// bot_relay.outbox.pending, onboarding.ended, setup.ready, free_tier.challenge,
 /// reaction, message.reaction, review.summary, agent.print, session.control.update,
 /// session.resume_progress, skills.changed. They drive desktop surfaces this app
 /// does not have, or (skills.changed) a command catalog this app keeps locally.
+///
+/// `agent.terminal.output` / `terminal.close` USED to be on that list. They are
+/// now handled, because they are the only evidence that a process the agent
+/// started is alive, and the conversation window shows it
+/// (see `conversation_activity_and_reasoning_test.dart`).
 final _cfg = GatewayConfig(url: 'http://localhost:1');
 
 class R64bGateway extends GatewayClient {

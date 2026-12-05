@@ -883,3 +883,182 @@ class SlashDispatch {
   /// Display text for display-only results (falls back to the notice).
   String get display => output.isNotEmpty ? output : notice;
 }
+
+/// One entry of the gateway's task list.
+///
+/// The gateway publishes the WHOLE list on every change (`todo.updated`,
+/// `tool_progress._normalize_todo_state` → `{todos: [...], revision: N}`), so
+/// the app never merges deltas — it replaces the snapshot and keeps the
+/// revision as a watermark. [status] is the gateway's own word: `pending`,
+/// `in_progress`, `completed` or `cancelled`.
+class TodoItem {
+  TodoItem({
+    required this.id,
+    required this.content,
+    required this.status,
+    this.parent = '',
+  });
+
+  final String id;
+  final String content;
+  final String status;
+
+  /// Optional parent id for a nested subtask.
+  final String parent;
+
+  bool get isDone => status == 'completed';
+  bool get isCancelled => status == 'cancelled';
+  bool get isInProgress => status == 'in_progress';
+
+  /// A row the reader can tick: neither open nor already finished.
+  bool get isSettled => isDone || isCancelled;
+
+  /// Parse one `todo.updated` snapshot; junk entries are skipped rather than
+  /// crashing the transcript, and a non-list payload yields an empty list.
+  static List<TodoItem> fromSnapshot(Object? todos) {
+    if (todos is! List) return const [];
+    final out = <TodoItem>[];
+    for (final t in todos) {
+      if (t is! Map) continue;
+      final id = (t['id'] ?? '').toString();
+      final content = (t['content'] ?? '').toString().trim();
+      if (id.isEmpty && content.isEmpty) continue;
+      out.add(TodoItem(
+        id: id,
+        content: content,
+        status: (t['status'] ?? 'pending').toString(),
+        parent: (t['parent'] ?? '').toString(),
+      ));
+    }
+    return out;
+  }
+}
+
+/// A delegated subagent, as the PARENT session's `subagent.*` events describe
+/// it (`tui_gateway/tool_progress._subagent_payload`).
+///
+/// The gateway relays the child's lifecycle onto the parent's sid so a viewer
+/// can show the branch it kicked off; the child's own token stream is mirrored
+/// onto the child session and is deliberately not sent here (`subagent.text` is
+/// skipped on the parent). Identity fields are optional on the wire — older
+/// emitters omit them — so [id] falls back to a positional key.
+class SubagentActivity {
+  SubagentActivity({
+    required this.id,
+    this.goal = '',
+    this.model = '',
+    this.status = 'running',
+    this.toolName = '',
+    this.toolPreview = '',
+    this.toolCount = 0,
+    this.apiCalls = 0,
+    this.depth = 1,
+    this.summary = '',
+    this.taskCount = 1,
+    this.taskIndex = 0,
+    DateTime? startedAt,
+    DateTime? updatedAt,
+  })  : startedAt = startedAt ?? DateTime.now(),
+        updatedAt = updatedAt ?? DateTime.now();
+
+  final String id;
+  String goal;
+  String model;
+
+  /// Gateway vocabulary. `running` until a terminal status arrives; the
+  /// failure words the gateway itself uses are `failed`, `error`, `timeout`.
+  String status;
+
+  /// The tool the child is currently inside, when the relay says so.
+  String toolName;
+  String toolPreview;
+  int toolCount;
+  int apiCalls;
+  int depth;
+  String summary;
+  int taskCount;
+  int taskIndex;
+  DateTime startedAt;
+  DateTime updatedAt;
+
+  /// Statuses that mean the branch is finished. Deliberately a wide net: an
+  /// unknown word renders as "finished" rather than leaving a spinner forever.
+  static const Set<String> terminalStatuses = {
+    'completed',
+    'complete',
+    'ok',
+    'done',
+    'failed',
+    'error',
+    'timeout',
+    'interrupted',
+    'dismissed',
+    'stopped',
+    'cancelled',
+    'unknown',
+  };
+
+  /// Words the gateway uses BEFORE the child runs. `subagent.spawn_requested`
+  /// is defined as "delegate_task accepted a child goal (before the child
+  /// starts)" (`tui_gateway/contracts/events.py`), so it is an intent marker
+  /// and must not drive a loading indicator.
+  static const Set<String> preStartStatuses = {
+    'pending',
+    'spawn_requested',
+    'queued',
+  };
+
+  /// A branch that reached a terminal status.
+  bool get settled => terminalStatuses.contains(status);
+
+  /// Accepted but not yet started.
+  bool get pending => preStartStatuses.contains(status);
+
+  bool get running => !settled && !pending;
+  bool get failed => const {'failed', 'error', 'timeout'}.contains(status);
+
+  /// One-line description for the activity panel.
+  String get label {
+    if (goal.isNotEmpty) return goal;
+    if (toolName.isNotEmpty) return toolName;
+    return 'Delegated task';
+  }
+}
+
+/// A side agent or agent-owned background process the conversation started.
+///
+/// Sources: `background.complete` / `btw.complete` (a /background or /btw side
+/// agent's answer, `gateway/session_tui_side.py` — it never becomes session
+/// history) and the process registry's `agent.terminal.output` /
+/// `terminal.close` pair.
+class BackgroundActivity {
+  BackgroundActivity({
+    required this.id,
+    required this.kind,
+    this.label = '',
+    this.detail = '',
+    this.note = '',
+    this.running = true,
+    DateTime? startedAt,
+    DateTime? updatedAt,
+  })  : startedAt = startedAt ?? DateTime.now(),
+        updatedAt = updatedAt ?? DateTime.now();
+
+  final String id;
+
+  /// `background` | `btw` | `process`.
+  final String kind;
+  String label;
+  String detail;
+
+  /// Why this row stopped reporting, in the gateway's own terms: `terminal.close`
+  /// drops the read-only tab while the process keeps running
+  /// (`tui_gateway/session_notifications.py` wires the registry's `on_close` to
+  /// it), and a process that genuinely exits publishes nothing at all. So a row
+  /// going quiet is the loss of a liveness source, not a completion, and the
+  /// panel says which.
+  String note;
+  bool running;
+  DateTime startedAt;
+  DateTime updatedAt;
+}

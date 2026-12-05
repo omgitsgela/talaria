@@ -207,6 +207,21 @@ class _DiagnosticsCardState extends State<_DiagnosticsCard> {
         'conversation open':
             widget.store.activeStoredSessionId == null ? 'no' : 'yes',
         'context usage': widget.store.contextUsage.label ?? 'not reported',
+        // "Reasoning only appears at the end" has two possible causes that look
+        // identical on screen: the gateway streamed nothing, or it streamed and
+        // the view did not paint. These numbers separate them, so a copied
+        // report answers the question instead of reopening it.
+        'reasoning streamed this turn':
+            '${widget.store.reasoningDeltasThisTurn} deltas, '
+                '${widget.store.reasoningCharsThisTurn} chars',
+        'reasoning streamed previous turn':
+            '${widget.store.reasoningDeltasLastTurn} deltas, '
+                '${widget.store.reasoningCharsLastTurn} chars',
+        'reasoning flag on the running session':
+            widget.store.reasoningFlagConfirmed ? 'confirmed' : 'NOT confirmed',
+        'live work on screen': '${widget.store.todosSettled}/${widget.store.todos.length} tasks, '
+            '${widget.store.subagents.length} delegated, '
+            '${widget.store.backgroundTasks.length} side',
       };
 
   Future<void> _copyReport() async {

@@ -17,6 +17,7 @@ import '../widgets/context_meter.dart';
 import '../widgets/message_bubble.dart';
 import '../widgets/gateway_prompts.dart';
 import '../widgets/queued_prompt_strip.dart';
+import '../widgets/activity_panel.dart';
 import '../widgets/attachment_strip.dart';
 import '../media/image_attachment.dart';
 import 'settings_screen.dart';
@@ -1013,6 +1014,12 @@ class _HomeScreenState extends State<HomeScreen> {
                         ),
                 ),
                 if (req != null) _RequestCard(req: req, store: store),
+                // The work a turn is doing that never becomes a transcript
+                // row: the task list, delegated subagents, and side jobs. It
+                // sits with the goal bar, not in the transcript, because it is
+                // live STATE that changes shape during the turn - a row per
+                // update would be rewritten by the next history pull.
+                ActivityPanel(store: store),
                 _GoalBar(store: store),
                 _Composer(
                   controller: _input,
@@ -1558,15 +1565,24 @@ class _ChatAppbar extends StatelessWidget {
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          Icon(
-                            store.streaming ? Icons.auto_awesome : Icons.circle,
-                            size: 10,
-                            color: !connected
-                                ? cs.onErrorContainer
-                                : store.streaming
-                                    ? cs.onTertiaryContainer
-                                    : cs.onPrimaryContainer,
-                          ),
+                          // A moving indicator, not a static glyph: an
+                          // in-progress conversation has to read as working
+                          // from the conversation view itself, whether or not
+                          // there is an activity panel below it.
+                          store.streaming
+                              ? WorkingPulse(
+                                  size: 10,
+                                  color: !connected
+                                      ? cs.onErrorContainer
+                                      : cs.onTertiaryContainer,
+                                )
+                              : Icon(
+                                  Icons.circle,
+                                  size: 10,
+                                  color: !connected
+                                      ? cs.onErrorContainer
+                                      : cs.onPrimaryContainer,
+                                ),
                           const SizedBox(width: 6),
                           Text(
                             store.streaming
@@ -2767,10 +2783,16 @@ class _MarqueeTextState extends State<MarqueeText>
 }
 
 /// Small status dot for a session row, colored like the desktop sidebar:
-///   - `working`     → filled accent (the turn is running)
+///   - `working`     → filled accent, BREATHING (the turn is running)
 ///   - `needs-input` → filled amber (a clarify/approval is blocking — the
 ///                     only state that demands a response)
 ///   - anything else → faint outline (idle / no live turn)
+///
+/// The working state has to move. A row that is merely colored like every
+/// other row cannot answer "is that conversation still doing something?" from
+/// across the room, and a turn can run for minutes with the transcript off
+/// screen. The same pulse the activity panel header uses, so both surfaces say
+/// the same thing the same way.
 class _SessionDot extends StatelessWidget {
   const _SessionDot({required this.state});
   final String state;
@@ -2778,25 +2800,21 @@ class _SessionDot extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    if (state == 'working') {
+      return Semantics(label: 'Working', child: const WorkingPulse());
+    }
     final Color color;
     final bool filled;
     switch (state) {
       case 'needs-input':
         color = const Color(0xFFE0A800); // amber
         filled = true;
-      case 'working':
-        color = cs.primary;
-        filled = true;
       default:
         color = cs.outlineVariant;
         filled = false;
     }
     return Semantics(
-      label: state == 'working'
-          ? 'Working'
-          : state == 'needs-input'
-              ? 'Needs input'
-              : 'Idle',
+      label: state == 'needs-input' ? 'Needs input' : 'Idle',
       child: Container(
         width: state == 'idle' ? 7 : 9,
         height: state == 'idle' ? 7 : 9,

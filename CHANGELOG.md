@@ -1,3 +1,43 @@
+## 1.5.8
+
+### build 75
+- **Reasoning traces stream while the turn runs.** The gateway installs the
+  reasoning sink PER TURN from the session flag `show_reasoning`, and that flag
+  is runtime state. The app wrote it once, at attach; the runtime it wrote can
+  go stale (idle reap, and a `prompt.submit` 4001 recovery silently re-resumes
+  onto a different session id), so a later turn ran with no sink and the whole
+  trace appeared only when the durable rows landed. The app now writes the flag
+  on attach, on resume and on a new chat, treats the gateway's own echo as the
+  confirmation, keeps that confirmation scoped to the (runtime, value) pair it
+  was written for, and re-asserts it before any turn that would otherwise run
+  unconfirmed.
+- Settings → Diagnostics now carries how many `reasoning.delta` events and how
+  many characters arrived for the current turn and the previous one. That is the
+  difference between "the gateway streamed nothing" and "it streamed and the app
+  did not paint it", which look identical on screen.
+- **A conversation now shows the work its transcript cannot.** New panel above
+  the composer: the task list with a progress bar, delegated children, side
+  agents and agent-owned processes. Every row comes from what the gateway
+  actually publishes — `todo.updated`, `subagent.*`, `background.complete`,
+  `btw.complete`, `agent.terminal.output`, `terminal.close` — plus the
+  `todo_state` the resume/create snapshot carries, which is not part of
+  `messages`.
+- **Working conversations move.** The header chip in the conversation view and
+  the roster dot breathe while a turn runs, and the panel header moves only when
+  a turn is running AND something inside it is actually running. A child that
+  was only accepted, a process whose tab was closed, and a plan left
+  `in_progress` after its turn ended all say what they are and stay still.
+- Review fixes: a cleared plan no longer leaves a revision watermark that hides
+  the NEXT conversation's plan; a revision-0 replay can no longer roll a newer
+  plan backwards; a side agent's answer belonging to another conversation no
+  longer lands in this panel; `terminal.close` reads as "the tab was closed",
+  not process death (the registry drops the view, keeps the process, and
+  publishes no exit event at all); the per-turn counters follow the turn
+  boundary instead of the submit, so a mid-turn `/queue` no longer zeroes the
+  running turn; delegations and side rows are capped and the panel's height is
+  bounded, so a wide fan-out cannot resize the transcript under a reader;
+  disconnect clears the panel and its watermark with everything else.
+
 ## 1.5.7
 
 ### build 74

@@ -261,7 +261,7 @@ class ChatStore extends ChangeNotifier {
       _refusalReason(e) == 'unknown_method' ||
       e.message.startsWith('unknown method');
 
-  /// Mirror the app's trace-visibility toggle onto the SESSION.
+  /// Mirror the app's trace-visibility toggle onto the SESSION, and CONFIRM it.
   ///
   /// The gateway installs its reasoning sink, and therefore streams
   /// `reasoning.delta`, only for a session whose `show_reasoning` flag is on;
@@ -271,18 +271,62 @@ class ChatStore extends ChangeNotifier {
   /// its durable rows still carried reasoning, and why the old `config.get
   /// reasoning` read looked fine: `display` reports the profile's display
   /// config, not this session's turn flag.
+  ///
+  /// Writing it once at attach is NOT enough. The sink is installed PER TURN
+  /// from the live session object (`gateway/local_viewer_events.wire` reads
+  /// `show_reasoning(turn)` when the turn is wired), and the live object the
+  /// flag was written to can stop being the one that runs the next turn: the
+  /// gateway reaps a runtime after a WS detach or an idle TTL, and `send()`'s
+  /// documented 4001 recovery resumes the STORED id and gets a DIFFERENT
+  /// runtime sid. The flag is session-RUNTIME state, so the new runtime has
+  /// none and the turn streams nothing — which is exactly "no reasoning while
+  /// I watch, all of it appears when the reply lands".
+  ///
+  /// So: read the gateway's own answer (`show_reasoning_config` replies with
+  /// the value it now holds for that session) and remember whether it stuck;
+  /// [_ensureSessionReasoningFlagBeforeTurn] re-writes it before any turn that
+  /// would otherwise run unconfirmed.
   Future<void> _applySessionReasoningFlag(String sid) async {
     if (!_canonical || sid.isEmpty) return;
     final value = _showReasoning ? '1' : '0';
     try {
-      await _client.request('config.set', {
+      final res = await _client.request('config.set', {
         'session_id': sid,
         'key': 'show_reasoning',
         'value': value,
       });
+      // `show_reasoning_config` (gateway/session_busy_controls.py) writes the
+      // flag and answers `{key, value: '1'|'0', scope: 'session'}` with the
+      // value the SESSION now holds. So a matching echo is the proof. A
+      // mismatch is not evidence that the user wants traces hidden: it means
+      // this runtime is not the one we wrote, so leave the toggle alone and
+      // stay unconfirmed, which re-writes on the next send.
+      final answered = (res['value'] ?? '').toString();
+      // The echo belongs to the runtime we wrote. If the user switched
+      // conversations while this was in flight, an in-flight echo must not
+      // vouch for the newly active runtime, and it must not silently undo a
+      // toggle the user made in the meantime.
+      if (answered == value && sid == _activeSessionId) {
+        _confirmReasoningFlag(sid, value);
+      } else {
+        _invalidateReasoningFlag();
+      }
     } catch (_) {
       // A gateway that does not serve the session flag keeps its own default.
+      // Leave the flag unconfirmed so the pre-turn check keeps trying.
+      _invalidateReasoningFlag();
     }
+  }
+
+  /// Re-assert the live-reasoning flag when the last write is not confirmed
+  /// against the runtime that is about to run the turn. Cheap (one RPC) and
+  /// only ever fires when something went stale.
+  Future<void> _ensureSessionReasoningFlagBeforeTurn() async {
+    if (!_canonical) return;
+    final sid = _activeSessionId;
+    if (sid == null || sid.isEmpty) return;
+    if (reasoningFlagConfirmed) return;
+    await _applySessionReasoningFlag(sid);
   }
 
   /// Read the session's reasoning-display flag (canonical gateways only).
@@ -295,7 +339,17 @@ class ChatStore extends ChangeNotifier {
         'key': 'show_reasoning',
       });
       final v = res['value']?.toString() ?? '';
-      if (v == '1' || v == '0') _setShowReasoning(v == '1');
+      if (v == '1' || v == '0') {
+        _setShowReasoning(v == '1');
+        // A read is weaker evidence than a write: it says what the runtime
+        // holds, and it is only usable while that runtime is still the active
+        // one and the value still matches what the app asked for.
+        if (sid == _activeSessionId && v == (_showReasoning ? '1' : '0')) {
+          _confirmReasoningFlag(sid, v);
+        } else {
+          _invalidateReasoningFlag();
+        }
+      }
     } catch (_) {
       // Best-effort; the app's own toggle remains authoritative locally.
     }
@@ -751,6 +805,272 @@ class ChatStore extends ChangeNotifier {
     _notify();
   }
 
+  // ── What this conversation is working on ─────────────────────────────
+  //
+  // None of this work reaches the durable transcript, so a mobile viewer that
+  // only paints transcript rows shows a conversation that appears to be doing
+  // nothing:
+  //   * the task list exists only as `todo.updated` full snapshots
+  //     (`tool_progress._normalize_todo_state`);
+  //   * a delegated subagent is relayed onto the PARENT session's sid as
+  //     `subagent.start` / `subagent.tool` / `subagent.thinking` /
+  //     `subagent.complete` (`_subagent_payload`);
+  //   * a /background or /btw side agent's answer arrives ONLY as its
+  //     `*.complete` event (`gateway/session_tui_side.py`), and an agent-owned
+  //     process reports through `agent.terminal.output` / `terminal.close`.
+  // The store keeps that state for the active conversation so the conversation
+  // window can show it. All of it is cleared on a session switch.
+  List<TodoItem> _todos = const [];
+  int _todoRevision = 0;
+  final Map<String, SubagentActivity> _subagents = {};
+  final Map<String, BackgroundActivity> _background = {};
+
+  List<TodoItem> get todos => _todos;
+  int get todoRevision => _todoRevision;
+  int get todosSettled => _todos.where((t) => t.isSettled).length;
+  bool get hasTodos => _todos.isNotEmpty;
+
+  /// Delegated children for this conversation: running ones first, then by
+  /// the order the gateway started relaying them.
+  List<SubagentActivity> get subagents {
+    final all = _subagents.values.toList()
+      ..sort((a, b) {
+        if (a.running != b.running) return a.running ? -1 : 1;
+        return a.startedAt.compareTo(b.startedAt);
+      });
+    return all;
+  }
+
+  /// Side agents and agent-owned processes: running first, then oldest first.
+  List<BackgroundActivity> get backgroundTasks {
+    final all = _background.values.toList()
+      ..sort((a, b) {
+        if (a.running != b.running) return a.running ? -1 : 1;
+        return a.startedAt.compareTo(b.startedAt);
+      });
+    return all;
+  }
+
+  /// Anything to show in the activity panel?
+  bool get hasActivity =>
+      _todos.isNotEmpty || _subagents.isNotEmpty || _background.isNotEmpty;
+
+  /// Replace the task list with a `todo.updated` snapshot (the gateway sends
+  /// the whole list every time; merging deltas would invent order it never
+  /// published). A snapshot at revision 0 with no entries is the gateway's
+  /// "nothing here" marker, not a real clear.
+  void _applyTodoSnapshot(Map payload, {bool force = false}) {
+    final rev = payload['revision'];
+    final revision = rev is num ? rev.toInt() : 0;
+    final parsed = TodoItem.fromSnapshot(payload['todos']);
+    if (parsed.isEmpty && revision == 0 && !force) return;
+    if (parsed.isEmpty && _todos.isEmpty) return;
+    // Monotonicity applies to a NON-EMPTY snapshot too, including one stamped
+    // revision 0: the gateway's own cache keeps a snapshot only when
+    // `state["revision"] >= cached["revision"]`
+    // (`tui_gateway/tool_progress.py::_cache_todo_state`), so accepting a
+    // revision-0 plan over a newer one would roll the list backwards on a
+    // reconnect replay.
+    if (parsed.isNotEmpty && revision < _todoRevision) return;
+    _todos = parsed;
+    if (revision != 0) _todoRevision = revision;
+    _notify();
+  }
+
+  /// Fold one `subagent.*` relay into the branch table, keyed by the gateway's
+  /// `subagent_id` (identity fields are optional on the wire, so a positional
+  /// key keeps a batch of children distinguishable when they are absent).
+  void _applySubagentEvent(GatewayEvent ev) {
+    final p = ev.payload;
+    final id = (p['subagent_id'] ?? '').toString();
+    final childSid = (p['child_session_id'] ?? '').toString();
+    // Prefer the gateway's own identity: the live relay always carries
+    // `subagent_id` (its own suite asserts it —
+    // `tests/gateway/test_session_subagent_live.py`). `task_index` is ALWAYS
+    // present and defaults to 0 (`tool_progress.py:477`), so it separates
+    // children only WITHIN one batch and must never be the primary key.
+    final key = id.isNotEmpty
+        ? id
+        : childSid.isNotEmpty
+            ? childSid
+            : 'task-${p['task_index'] ?? 0}';
+    final entry = _subagents.putIfAbsent(
+        key, () => SubagentActivity(id: key, startedAt: DateTime.now()));
+    final goal = (p['goal'] ?? ev.text ?? '').toString().trim();
+    if (goal.isNotEmpty) entry.goal = goal;
+    final model = (p['model'] ?? '').toString();
+    if (model.isNotEmpty) entry.model = model;
+    final tool = (p['tool_name'] ?? '').toString();
+    if (tool.isNotEmpty) {
+      entry.toolName = tool;
+      entry.toolPreview = (p['tool_preview'] ?? ev.text ?? '').toString();
+    }
+    for (final pair in const [
+      ['tool_count', 1],
+      ['api_calls', 2],
+      ['depth', 3],
+      ['task_count', 4],
+      ['task_index', 5],
+    ]) {
+      final v = p[pair[0]];
+      if (v is num) {
+        switch (pair[1]) {
+          case 1:
+            entry.toolCount = v.toInt();
+            break;
+          case 2:
+            entry.apiCalls = v.toInt();
+            break;
+          case 3:
+            entry.depth = v.toInt();
+            break;
+          case 4:
+            entry.taskCount = v.toInt();
+            break;
+          case 5:
+            entry.taskIndex = v.toInt();
+            break;
+        }
+      }
+    }
+    final status = (p['status'] ?? '').toString();
+    if (status.isNotEmpty) {
+      entry.status = status;
+    } else if (ev.type == 'subagent.spawn_requested') {
+      // `tui_gateway/contracts/events.py`: spawn_requested means
+      // "delegate_task accepted a child goal (before the child starts)". It is
+      // an intent marker, not evidence of work running, so it must not drive
+      // the panel's motion.
+      entry.status = 'pending';
+    } else if (ev.type == 'subagent.complete') {
+      entry.status = 'completed';
+    } else if (entry.pending) {
+      // Any other lifecycle event (`start`, `tool`, `thinking`) is evidence the
+      // child is actually running. A child accepted at `spawn_requested` must
+      // not sit at "accepted" once the relay moved past it.
+      entry.status = 'running';
+    }
+    final summary = (p['summary'] ?? '').toString().trim();
+    if (summary.isNotEmpty) entry.summary = summary;
+    entry.updatedAt = DateTime.now();
+    _pruneActivity();
+    _notify();
+  }
+
+  /// A side agent finished, or an agent-owned process spoke / closed.
+  void _applyBackgroundEvent(GatewayEvent ev) {
+    final p = ev.payload;
+    switch (ev.type) {
+      case 'background.complete':
+      case 'btw.complete':
+        {
+          final task = (p['task_id'] ?? '').toString();
+          if (task.isEmpty) return;
+          final entry = _background.putIfAbsent('side-$task',
+              () => BackgroundActivity(
+                  id: 'side-$task',
+                  kind: ev.type == 'btw.complete' ? 'btw' : 'background'));
+          final text = (p['text'] ?? ev.text).toString().trim();
+          final question = (p['question'] ?? '').toString().trim();
+          if (question.isNotEmpty) entry.label = question;
+          if (text.isNotEmpty) entry.detail = text;
+          entry.running = false;
+          entry.updatedAt = DateTime.now();
+          _notify();
+        }
+        break;
+      case 'agent.terminal.output':
+        {
+          final pid = (p['process_id'] ?? '').toString();
+          if (pid.isEmpty) return;
+          final entry = _background.putIfAbsent('proc-$pid',
+              () => BackgroundActivity(
+                  id: 'proc-$pid', kind: 'process', label: 'Background process'));
+          final chunk = (p['chunk'] ?? '').toString();
+          if (chunk.trim().isNotEmpty) {
+            // Keep the tail: this is a liveness line, not a log viewer.
+            final merged = '${entry.detail}$chunk'.trim();
+            entry.detail = merged.length <= 240
+                ? merged
+                : merged.substring(merged.length - 240);
+          }
+          entry.running = true;
+          entry.updatedAt = DateTime.now();
+          _pruneActivity();
+          _notify();
+        }
+        break;
+      case 'terminal.close':
+        {
+          final pid = (p['process_id'] ?? '').toString();
+          if (pid.isEmpty) return;
+          final entry = _background['proc-$pid'];
+          if (entry == null) return;
+          // NOT process death. The executable meaning is "drop the read-only
+          // tab; the process keeps running and its output keeps buffering"
+          // (`tui_gateway/session_notifications.py:910-927`,
+          // `tools/close_terminal_tool.py` schema text), even though the
+          // contract model says "closed". The row stops claiming liveness —
+          // this app has no further source for it — and says what happened.
+          entry.running = false;
+          entry.note = 'tab closed; process still owned by the host';
+          entry.updatedAt = DateTime.now();
+          _notify();
+        }
+        break;
+    }
+  }
+
+  void _clearActivityState() {
+    // Unconditional on purpose. The watermark must go with the list: the
+    // gateway's real clear is `{todos: [], revision: N>=1}`
+    // (`tool_progress.py::_normalize_todo_state`), so `_todos` can be empty
+    // while `_todoRevision` still sits at N. Leaving it there rejects every
+    // snapshot of the NEXT conversation until its revision climbs past N, and
+    // the panel shows no plan at all.
+    _todos = const [];
+    _todoRevision = 0;
+    _subagents.clear();
+    _background.clear();
+  }
+
+  /// Bound the branch tables. A long delegation batch or a busy background
+  /// process would otherwise grow the maps (and the panel) without limit for
+  /// the life of the connection. Settled rows go oldest-first; live rows are
+  /// never dropped, so a running child cannot be evicted by its own noise.
+  static const int _maxTrackedActivity = 24;
+
+  void _pruneActivity() {
+    if (_subagents.length > _maxTrackedActivity) {
+      final done = _subagents.values.where((s) => s.settled).toList()
+        ..sort((a, b) => a.updatedAt.compareTo(b.updatedAt));
+      for (final s in done) {
+        if (_subagents.length <= _maxTrackedActivity) break;
+        _subagents.remove(s.id);
+      }
+    }
+    if (_background.length > _maxTrackedActivity) {
+      final done = _background.values.where((b) => !b.running).toList()
+        ..sort((a, b) => a.updatedAt.compareTo(b.updatedAt));
+      for (final b in done) {
+        if (_background.length <= _maxTrackedActivity) break;
+        _background.remove(b.id);
+      }
+    }
+  }
+
+  /// Take the activity state that a resume/create snapshot carries.
+  ///
+  /// The task list is the piece the gateway attaches to a snapshot
+  /// (`tui_gateway/session_registry.py::_attach_todo_state`); it is not part of
+  /// the message rows, so a hydrator that ignores it shows an open conversation
+  /// with no plan until the next `todo.updated`. A snapshot without the key
+  /// simply leaves the list to fill from live events.
+  void _hydrateActivityFromSnapshot(Map res) {
+    final state = res['todo_state'];
+    if (state is Map) _applyTodoSnapshot(state, force: true);
+  }
+
   // ── Persistent long-horizon goal (composer status parity) ─────────
   // A `/goal <text>` goal persists across many turns. Its live state is read
   // on demand via the read-only `slash.exec {command:'goal status'}` RPC and
@@ -1120,6 +1440,86 @@ class ChatStore extends ChangeNotifier {
   bool _showReasoning = true;
   bool get showReasoning => _showReasoning;
 
+  /// Did the gateway confirm that the SESSION flag matching [_showReasoning]
+  /// is actually set on the runtime this conversation runs on? Written by
+  /// [_applySessionReasoningFlag] from the gateway's own reply, cleared on a
+  /// toggle, a session switch, or any attach that could hand back a different
+  /// runtime. While it is false, [_ensureSessionReasoningFlagBeforeTurn]
+  /// re-writes it before the next send.
+  // Confirmation is scoped to (runtime sid, value), not a bare bool. The flag
+  // is runtime state (`gateway/session_busy_controls.py::show_reasoning_config`),
+  // a re-resume hands back a DIFFERENT sid, and the user's toggle changes the
+  // value we expect. An echo for a sid we no longer hold — or for a value the
+  // user has since changed — proves nothing about the runtime that is about to
+  // run the turn.
+  String? _reasoningFlagSid;
+  String _reasoningFlagValue = '';
+
+  /// True only while the runtime currently active holds the value this app wants.
+  bool get reasoningFlagConfirmed =>
+      _reasoningFlagSid != null &&
+      _reasoningFlagSid == _activeSessionId &&
+      _reasoningFlagValue == (_showReasoning ? '1' : '0');
+
+  /// Which runtime the confirmation belongs to (null when nothing is
+  /// confirmed). Surfaced for diagnostics: "the flag is set" is meaningless
+  /// unless it says SET ON THE RUNTIME THAT WILL RUN THE TURN.
+  String? get reasoningFlagRuntimeId => reasoningFlagConfirmed
+      ? _reasoningFlagSid
+      : null;
+
+  void _confirmReasoningFlag(String sid, String value) {
+    _reasoningFlagSid = sid;
+    _reasoningFlagValue = value;
+  }
+
+  void _invalidateReasoningFlag() {
+    _reasoningFlagSid = null;
+    _reasoningFlagValue = '';
+  }
+
+  // Live-reasoning diagnostics for the current/last turn. The two possible
+  // causes of "traces only appear at the end" look identical on screen — the
+  // gateway streamed nothing, or the app streamed and failed to paint — and
+  // the app cannot see the gateway's side without these numbers. They count
+  // what actually arrived on the wire, so one screenshot settles it.
+  // Set when an admission started a fresh turn whose first `message.start` has
+  // not arrived yet. See the `message.start` case for why the roll cannot happen
+  // at submit time.
+  bool _reasoningTurnRollPending = false;
+  int _reasoningDeltasThisTurn = 0;
+  int _reasoningCharsThisTurn = 0;
+  int _reasoningDeltasLastTurn = 0;
+  int _reasoningCharsLastTurn = 0;
+  int get reasoningDeltasThisTurn => _reasoningDeltasThisTurn;
+  int get reasoningCharsThisTurn => _reasoningCharsThisTurn;
+  int get reasoningDeltasLastTurn => _reasoningDeltasLastTurn;
+  int get reasoningCharsLastTurn => _reasoningCharsLastTurn;
+
+  void _noteReasoningDelta(GatewayEvent ev) {
+    _reasoningDeltasThisTurn++;
+    _reasoningCharsThisTurn += ev.text.length;
+  }
+
+  /// Roll the per-turn counters at the START of a turn, keeping the previous
+  /// turn's numbers readable while the new one runs.
+  void _beginReasoningTurnCounters() {
+    if (_reasoningDeltasThisTurn > 0 || _reasoningCharsThisTurn > 0) {
+      _reasoningDeltasLastTurn = _reasoningDeltasThisTurn;
+      _reasoningCharsLastTurn = _reasoningCharsThisTurn;
+    }
+    _reasoningDeltasThisTurn = 0;
+    _reasoningCharsThisTurn = 0;
+  }
+
+  @visibleForTesting
+  void resetReasoningCountersForTest() {
+    _reasoningDeltasThisTurn = 0;
+    _reasoningCharsThisTurn = 0;
+    _reasoningDeltasLastTurn = 0;
+    _reasoningCharsLastTurn = 0;
+  }
+
   /// Fresh read of the reasoning DISPLAY switch (show/hide). Called when the
   /// model quick-config opens so the trace-visibility reflects the live value
   /// (loadModelConfig is one-shot and only reads the effort).
@@ -1260,7 +1660,21 @@ class ChatStore extends ChangeNotifier {
           'value': value,
         });
         final v = res['value']?.toString() ?? '';
-        if (v == '1' || v == '0') _setShowReasoning(v == '1');
+        if (v == '1' || v == '0') {
+          final local = _showReasoning;
+          _setShowReasoning(v == '1');
+          // Confirmed only when the ACTIVE runtime now holds what this app
+          // asked for. An echo naming a runtime we no longer address, or a
+          // value the user has since changed, proves nothing about the turn
+          // that is about to run.
+          final writtenSid = _activeSessionId;
+          if (writtenSid != null && writtenSid.isNotEmpty &&
+              v == (local ? '1' : '0')) {
+            _confirmReasoningFlag(writtenSid, v);
+          } else {
+            _invalidateReasoningFlag();
+          }
+        }
         _notify();
         return _showReasoning ? 'show' : 'hide';
       } catch (e) {
@@ -1516,15 +1930,21 @@ class ChatStore extends ChangeNotifier {
       // and got `unknown_method` from a gateway that serves the authority.
       _noteSnapshot(res);
       _noteExecutionGeneration(res);
-      // An app-created session is not a TUI/Desktop launch, so the gateway's
-      // launch default for live reasoning is OFF. Make the session match this
-      // app's toggle or the turn installs no reasoning sink at all.
-      await _applySessionReasoningFlag(sid);
       _messages.clear();
       _transcriptEpoch++;
       _streaming = false;
       _statusLine = '';
       _resetTrackedStatus();
+      // An app-created session is not a TUI/Desktop launch, so the gateway's
+      // launch default for live reasoning is OFF. Make the session match this
+      // app's toggle or the turn installs no reasoning sink at all. AFTER the
+      // status reset: the reset deliberately drops the previous runtime's
+      // confirmation, and writing first let that reset erase the proof.
+      await _applySessionReasoningFlag(sid);
+      // The create answer is the resume snapshot, and the task list rides on
+      // it (`todo_state`). It is not in the message rows, so this is the only
+      // chance to show a plan that already exists.
+      _hydrateActivityFromSnapshot(res);
       // Keep the process alive so an idle backgrounded socket is not torn
       // down by the OS (the foreground service is the keep-alive, not a
       // turn lifetime).
@@ -2094,6 +2514,17 @@ class ChatStore extends ChangeNotifier {
     switch (ev.type) {
       case 'message.start':
         if (isActive) {
+          // A segment opening on a conversation that was not streaming is a
+          // new turn: roll the live-reasoning counters so the diagnostics
+          // describe the turn the user is watching. A send of our own set
+          // `_streaming` optimistically at submit, so the pending marker is
+          // what lets a fresh turn roll at its real boundary — rolling at
+          // submit time instead zeroes a RUNNING turn's numbers every time the
+          // user queues a mid-turn message.
+          if (_reasoningTurnRollPending || !_streaming) {
+            _beginReasoningTurnCounters();
+            _reasoningTurnRollPending = false;
+          }
           _ensureAssistantTail();
           _streaming = true;
         }
@@ -2173,7 +2604,11 @@ class ChatStore extends ChangeNotifier {
         // `reasoning.available` is the whole block for providers that do not
         // stream thinking (`tool_progress._progress_reasoning`): without it
         // their reasoning is invisible even though the display toggle is on.
+        // It is also what a NON-streaming turn leaves behind, so the two are
+        // counted separately: deltas arriving live is the healthy case, and
+        // only an `available` block arriving at the end is the symptom.
         if (isActive) {
+          if (ev.type == 'reasoning.delta') _noteReasoningDelta(ev);
           final m = _ensureAssistantTail();
           m.appendReasoning(ev.text);
           m.effectiveReasoning = _showReasoning ? m.reasoning : '';
@@ -2284,7 +2719,22 @@ class ChatStore extends ChangeNotifier {
         }
         break;
       case 'todo.updated':
-        if (isActive) _statusLine = 'Updating plan…';
+        // The gateway's whole task-list snapshot. It is NOT part of the
+        // transcript, so the conversation window is the only honest home.
+        if (isActive) _applyTodoSnapshot(ev.payload);
+        break;
+      case 'subagent.spawn_requested':
+      case 'subagent.start':
+      case 'subagent.tool':
+      case 'subagent.thinking':
+      case 'subagent.complete':
+        // A delegated child's lifecycle, relayed onto THIS session's sid.
+        if (isActive) _applySubagentEvent(ev);
+        break;
+      case 'agent.terminal.output':
+      case 'terminal.close':
+        // An agent-owned background process spoke / closed.
+        if (isActive) _applyBackgroundEvent(ev);
         break;
       case 'clarify.request':
       case 'approval.request':
@@ -2482,6 +2932,12 @@ class ChatStore extends ChangeNotifier {
         // history pull would delete it and it would read as a phantom message
         // that came and went. The honest surface is a notice plus a push.
         {
+          // The NOTICE is per-answer and belongs to whichever conversation
+          // asked, so it is not gated. The PANEL row is, like every other
+          // activity write: an ungated row lands in whatever conversation the
+          // user happens to be looking at, and `_applyBackgroundEvent`
+          // notifies on its own, bypassing the gate at the end of `_onEvent`.
+          if (isActive) _applyBackgroundEvent(ev);
           final text = (ev.payload['text'] ?? ev.text).toString().trim();
           final task = (ev.payload['task_id'] ?? '').toString();
           if (text.isNotEmpty) {
@@ -2852,6 +3308,16 @@ class ChatStore extends ChangeNotifier {
       _streaming = false;
       _statusLine = '';
       _compacting = false;
+      // A process row's only liveness source is `agent.terminal.output`, which
+      // arrives while a turn runs. The registry publishes no exit event, so
+      // between turns the app has no evidence the process is alive; leaving it
+      // spinning would be motion driven by a stale intent marker.
+      for (final entry in _background.values) {
+        if (entry.kind == 'process' && entry.running) {
+          entry.running = false;
+          if (entry.note.isEmpty) entry.note = 'idle since the last turn';
+        }
+      }
       // The turn is over: anything the user queued for "after this one" runs
       // now. One attempt per turn end, so a failure leaves the message queued
       // and visible rather than losing it.
@@ -3320,6 +3786,8 @@ class ChatStore extends ChangeNotifier {
 
   void _hydrateFromResume(Map<String, dynamic> res) {
     _noteSnapshot(res);
+    // The snapshot is also the only carrier of this conversation's task list.
+    _hydrateActivityFromSnapshot(res);
     final messages = res['messages'];
     final hydratedRows = messages is List ? messages.length : 0;
     if (messages is List && messages.isNotEmpty) {
@@ -3536,6 +4004,14 @@ class ChatStore extends ChangeNotifier {
       _transcriptEpoch++;
       _streaming = false;
       _resetTrackedStatus();
+      // A conversation started here is not a TUI/Desktop launch, so the
+      // gateway's launch default for live reasoning is OFF, and this is a NEW
+      // runtime whose flag was never written. Mirror the app's toggle onto it
+      // the way `connect()` and `resumeSession()` do (`show_reasoning_config`
+      // in gateway/session_busy_controls.py is session-RUNTIME state); without
+      // it the turn installs no reasoning sink and the trace only appears when
+      // the durable rows arrive.
+      await _applySessionReasoningFlag(sid);
       // Fresh transcript — nothing to scroll to yet; consume any pending jump
       // so a later first-message doesn't retrigger an open-jump.
       _pendingJumpToBottom = false;
@@ -4017,6 +4493,13 @@ class ChatStore extends ChangeNotifier {
     _modelConfigLoaded = false;
     _reasoningEffort = '';
     _fastMode = '';
+    _reasoningTurnRollPending = false;
+    // The live-reasoning flag is runtime state of the OUTGOING session's
+    // runtime. Until the new one confirms it, the next send re-writes it.
+    _invalidateReasoningFlag();
+    // Task lists, delegations and side work belong to the conversation that
+    // was just left, not the one being opened.
+    _clearActivityState();
   }
 
   /// Submit a message. Returns true when it reached the gateway (including
@@ -4140,6 +4623,21 @@ class ChatStore extends ChangeNotifier {
             (_attachmentDetails[ref]?.mime ?? '').isNotEmpty)
           {'path': ref, 'mime': _attachmentDetails[ref]!.mime!},
     ];
+    // The reasoning sink is wired PER TURN from the live session object, and
+    // the runtime this app attached to can go stale between turns (idle reap +
+    // the silent re-resume below hands back a different sid). Re-assert the
+    // session flag whenever the last write is not confirmed, or the turn runs
+    // with no sink and the trace only shows up when the durable rows land.
+    //
+    // The guard is SYNCHRONOUS on purpose. An unconditional `await` here puts a
+    // microtask between the caller and `prompt.submit`, and a `/queue` sent
+    // while idle reaches its admission in the same turn of the event loop; the
+    // hop is invisible to a user and invisible to a test that asserts the
+    // admission landed. When the flag is already confirmed, send() must not
+    // become any more asynchronous than it was.
+    if (!reasoningFlagConfirmed) {
+      await _ensureSessionReasoningFlagBeforeTurn();
+    }
     for (var attempt = 0; attempt < 2; attempt++) {
       try {
         final res = await _client.request('prompt.submit', {
@@ -4181,8 +4679,11 @@ class ChatStore extends ChangeNotifier {
         } else if (status == 'queued') {
           _statusLine = 'Queued — will run when the current turn finishes';
         } else {
-          // "streaming" (fresh turn) — keep the thinking indicator.
+          // "streaming" (fresh turn) — keep the thinking indicator, and mark
+          // the turn boundary so the reasoning counters roll at this turn's
+          // first `message.start` rather than at submit time.
           _statusLine = 'Thinking…';
+          _reasoningTurnRollPending = true;
         }
         if (!_disposed) notifyListeners();
         return true;
@@ -5184,6 +5685,9 @@ class ChatStore extends ChangeNotifier {
     if (v == _showReasoning) return;
     _showReasoning = v;
     _showReasoningDirty = true;
+    // The runtime no longer matches this app's choice until it is written and
+    // confirmed again.
+    _invalidateReasoningFlag();
     _applyReasoningDisplay();
   }
 
@@ -5904,7 +6408,10 @@ class ChatStore extends ChangeNotifier {
     _streaming = false;
     _statusLine = '';
     // Drop the tracked live state so a reconnect to a different gateway
-    // never shows dots/status from the previous connection.
+    // never shows dots/status from the previous connection. The activity panel
+    // is part of that state: a plan from the closed connection would otherwise
+    // sit above an empty transcript, watermark included.
+    _resetTrackedStatus();
     _sessionDotStates.clear();
     _lastGatewayStatus = '';
     _activeSessionSeenLive = false;
