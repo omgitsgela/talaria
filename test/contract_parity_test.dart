@@ -22,7 +22,7 @@ import 'package:flutter_test/flutter_test.dart';
 /// checkout, not hand-written:
 ///
 ///   hermes-agent/venv/bin/python scripts/gen_contract_fixture.py \
-///       --out /home/angela/talaria/test/data/gateway_contract_params.json
+///       --out `checkout/test/data/gateway_contract_params.json`
 ///
 /// The fixture lists the methods this app calls. Adding a NEW outbound method
 /// fails this test on purpose: the call has to be vetted against the live

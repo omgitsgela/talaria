@@ -1059,6 +1059,18 @@ class BackgroundActivity {
   /// panel says which.
   String note;
   bool running;
+
+  /// The host's own answer says this job ended badly (a non-zero `exit_code`,
+  /// including the registry's `-15` for a kill). Without it a row reading
+  /// "exit -15 (killed)" would wear a completion check.
+  bool failed = false;
+
+  /// Whether anything with authority said HOW this job ended, as opposed to it
+  /// simply stopping. The host's `exit_code` is that kind of answer; a read-only
+  /// tab closing, a turn ending, or a row going quiet is not. The panel draws a
+  /// completion check only for the first, so a job this app merely stopped
+  /// hearing about cannot wear one.
+  bool outcomeKnown = false;
   DateTime startedAt;
   DateTime updatedAt;
 }

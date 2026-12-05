@@ -1,3 +1,49 @@
+## 1.5.9
+
+### build 76
+- **Background work shows up even when it started while the phone was away.**
+  In 1.5.8 the `Side work` rows came only from `agent.terminal.output` and
+  `terminal.close`. Those frames are routed to the one transport attached at
+  that moment (`tui_gateway/server.py`, `write_json`) and are never replayed —
+  the resume snapshot carries `todo_state`, never a process list. A watcher the
+  agent started while this app was closed, or while a different conversation was
+  attached, therefore had no route onto the screen at all. The app now asks the
+  verb the desktop status stack already polls: `process.list`
+  (`tui_gateway/methods_tools.py`, rpc 5010, `live_session=True`), on create, on
+  resume, on conversation switch and at turn end, always carrying the LIVE sid
+  because the verb is session-scoped.
+- **A finished process can say how it ended.** The registry publishes nothing
+  when a process exits (`tools/process_registry.py` — output and close only), so
+  in 1.5.8 a finished job could only go quiet. The host's answer carries
+  `exit_code` and `completion_reason` (a kill is recorded as `exit_code: -15`,
+  `completion_reason: "killed"`), so a row reads `exit 0`, `exit 7`, or
+  `exit -15 (killed)`, and a non-zero exit draws a failure glyph instead of a
+  completion check. A side agent that failed publishes the same event with the
+  wording `error: <reason>`, so a failed `/background` or `/btw` reads as failed
+  too. A row whose outcome nobody actually reported draws an open circle: losing
+  a liveness source is not the same as finishing.
+- **The poll follows evidence, never intent.** A periodic read runs while the
+  host's own last answer says something is running, or while a turn is live AND
+  that host has answered this verb at least once; it stops when the conversation
+  settles, when the host has no such verb, and when the socket is not open. An
+  unknown-method answer (`-32601`, `tui_gateway/rpc_dispatch.py`) is the only
+  definitive "no such verb here"; a timeout is a blip and backs off, rather than
+  either hammering the host or quietly abandoning a watcher that never prints.
+- **Each read belongs to the conversation that asked.** A refresh issued while
+  another read is in flight is owed a read of its own, and an answer for a
+  conversation the user has already left is discarded rather than painted here.
+  The host's answer is authoritative for what it lists, but a row that reported
+  itself after that read began is newer than the answer and is not erased by it.
+- Settings → Diagnostics gained a `background processes` line — `2 running of 3
+  listed after 4 reads`, or `process.list unsupported by the host`, or
+  `process.list not answered yet`. That is the difference between "the host has
+  nothing" and "this app never asked / never got an answer", which looked
+  identical on screen.
+- Review fixes from the first pass over this diff: an in-flight read is no
+  longer shared between conversations; one timeout no longer ends the watch; a
+  killed row no longer wears a completion check; and the poll no longer holds a
+  timer open for a host that never answered the verb.
+
 ## 1.5.8
 
 ### build 75

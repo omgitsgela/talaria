@@ -138,6 +138,13 @@
     "session_id"
    ]
   },
+  "process.list": {
+   "canonical": null,
+   "legacy": [
+    "profile",
+    "session_id"
+   ]
+  },
   "profiles.list": {
    "canonical": [
     "include_sessions",

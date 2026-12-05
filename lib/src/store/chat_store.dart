@@ -975,6 +975,17 @@ class ChatStore extends ChangeNotifier {
           if (question.isNotEmpty) entry.label = question;
           if (text.isNotEmpty) entry.detail = text;
           entry.running = false;
+          // The gateway published this job's answer, which is a statement about
+          // how it ended (`gateway/session_tui_side.py`: a side agent's result
+          // reaches clients only as this event). It is also how a FAILED one
+          // arrives: the handler catches the exception and publishes the same
+          // event with `text: 'error: <reason>'` (session_tui_side.py, the
+          // `except Exception as exc` arm). There is no status field in the
+          // payload (`tui_gateway/contracts/events.py`, SideAgentCompletePayload
+          // = task_id/text/question), so the wording is the only evidence, and a
+          // row that reads 'error: ...' cannot wear a completion check.
+          entry.outcomeKnown = true;
+          entry.failed = text.toLowerCase().startsWith('error:');
           entry.updatedAt = DateTime.now();
           _notify();
         }
@@ -994,7 +1005,9 @@ class ChatStore extends ChangeNotifier {
                 ? merged
                 : merged.substring(merged.length - 240);
           }
-          entry.running = true;
+          if (!_processHostGone.contains('proc-$pid')) {
+            entry.running = true;
+          }
           entry.updatedAt = DateTime.now();
           _pruneActivity();
           _notify();
@@ -1013,12 +1026,22 @@ class ChatStore extends ChangeNotifier {
           // contract model says "closed". The row stops claiming liveness —
           // this app has no further source for it — and says what happened.
           entry.running = false;
-          entry.note = 'tab closed; process still owned by the host';
+          // If the host already reported how this job ended, that answer
+          // outranks this one: `terminal.close` says the tab went away, not that
+          // the process is still there, and overwriting `exit 0` with a claim of
+          // current ownership would contradict the registry.
+          if (!entry.outcomeKnown) {
+            entry.note = 'tab closed; process still owned by the host';
+          }
           entry.updatedAt = DateTime.now();
           _notify();
         }
         break;
     }
+    // A live frame is evidence too: a row this app knows only from output still
+    // claims to be running, and something has to be scheduled to learn how it
+    // ended. Without this the spinner sits until the next turn end or resume.
+    _syncProcessPolling();
   }
 
   void _clearActivityState() {
@@ -1032,6 +1055,12 @@ class ChatStore extends ChangeNotifier {
     _todoRevision = 0;
     _subagents.clear();
     _background.clear();
+    // Nothing to poll for once the rows are gone; a conversation switch must
+    // not leave a timer asking about the previous conversation's processes.
+    _processPollTimer?.cancel();
+    _processPollTimer = null;
+    _processPollArmed = null;
+    _processHostGone.clear();
   }
 
   /// Bound the branch tables. A long delegation batch or a busy background
@@ -1057,6 +1086,310 @@ class ChatStore extends ChangeNotifier {
         _background.remove(b.id);
       }
     }
+  }
+
+  // ── Agent-owned background processes (panel hydration) ──────────────
+  //
+  // The live pair `agent.terminal.output` / `terminal.close` is not enough on
+  // its own. `write_json` (`tui_gateway/server.py`) routes a session-scoped
+  // event frame to the ONE transport attached to that session at that moment,
+  // and this app attaches through the resume snapshot (message rows plus
+  // `todo_state`) rather than the `session.events.since` ring those frames land
+  // in. So a desktop viewer, a second client, or a phone whose OS reaped the app
+  // during the night has no way to see a watcher that started while it was gone.
+  // The Hermes desktop status stack does not depend on those frames either: it
+  // asks the host (`tui_gateway/methods_tools.py` -> `_session_processes`,
+  // scoped to the caller's session; declared result
+  // `ProcessListResult.processes`). This store asks the same verb.
+  String? _processRefreshSid;
+  Future<void>? _processRefreshInFlight;
+
+  // A read was asked for while another one was already running. An answer that
+  // began before that request cannot describe what it asked about, so the newer
+  // request is owed a read of its own instead of being folded into the old one.
+  bool _processTrailingRead = false;
+
+  // Reads are sequenced: an answer for a conversation the user left, and one
+  // that arrives after a newer answer, change nothing. A→B→A reattaches the
+  // original sid, so matching the sid alone is not enough.
+  int _processReadSeq = 0;
+  int _processAppliedSeq = 0;
+
+  // The host has no such verb (`-32601`, `tui_gateway/rpc_dispatch.py`). That
+  // is definitive: stop asking and keep what the live events gave.
+  bool _processListUnsupported = false;
+
+  // Consecutive reads that failed for a transient reason (a timeout, a socket
+  // blip, an authority change). NOT a refusal: the poll backs off rather than
+  // stopping, so one bad read does not silently abandon a quiet watcher.
+  int _processListFailures = 0;
+
+  // The last VALID host answer — a reply carrying the declared `processes` key.
+  // Kept apart from the rows the live events produced, so the polling cadence
+  // and the Settings line speak for the host and not for the merge.
+  int? _processHostTotal;
+  int? _processHostRunning;
+  int _processOverflow = 0;
+
+  // Ids the host's own answer reported as no longer running. A frame that
+  // arrives after that verdict (out of order, or replayed on a reattach) must
+  // not turn a recorded exit back into a spinner: the registry gives a restarted
+  // process a NEW id, so a downed id never legitimately comes back.
+  final Set<String> _processHostGone = <String>{};
+  int _processPollCount = 0;
+  Timer? _processPollTimer;
+  Duration? _processPollArmed;
+
+  /// How often to re-ask while the host itself says something is running.
+  /// Overridable so a test can watch the cadence without waiting five seconds.
+  @visibleForTesting
+  Duration processPollInterval = const Duration(seconds: 5);
+
+  /// How often to ask while a turn is live and nothing has been seen yet. A
+  /// background process announces nothing when it begins (`tools/
+  /// process_registry.py` publishes on output and on close only), so a watcher
+  /// started mid-turn needs discovery — at a cadence slow enough to be cheap
+  /// next to the events already arriving.
+  @visibleForTesting
+  Duration processDiscoveryInterval = const Duration(seconds: 15);
+
+  /// Diagnostics: what the host's own answer last said, in the host's terms.
+  String get processesDiagnostics {
+    if (_processListUnsupported) return 'process.list unsupported by the host';
+    if (_processHostTotal == null) {
+      if (_processListFailures > 0) {
+        return 'process.list unanswered ($_processListFailures read failure(s))';
+      }
+      return 'process.list not answered yet';
+    }
+    final more = _processOverflow > 0 ? ' (+$_processOverflow not shown)' : '';
+    final failed =
+        _processListFailures > 0 ? ' $_processListFailures earlier failure(s)' : '';
+    // The read count is the part that says this app asked. A line that only
+    // counts rows could be produced by an event alone, which is exactly the
+    // 1.5.8 state that looked healthy while the host was never consulted.
+    final reads = _processPollCount == 1 ? '1 read' : '$_processPollCount reads';
+    return '${_processHostRunning ?? 0} running of $_processHostTotal '
+        'listed after $reads$more$failed';
+  }
+
+  /// Ask the host which background processes this conversation owns.
+  ///
+  /// Best-effort and coalesced, but scoped to the conversation that asked: a
+  /// read in flight for a DIFFERENT conversation is not an answer for this one,
+  /// so it is not joined, and an answer for a conversation that is no longer on
+  /// screen changes nothing.
+  Future<void> refreshSessionProcesses() async {
+    final sid = _activeSessionId;
+    if (sid == null || sid.isEmpty) return;
+    if (_client.state != GwConnectionState.open) return;
+    // A host that has no such verb gets no further automatic asks; opening a
+    // conversation re-probes it (see the reset in [_resetTrackedStatus]).
+    if (_processListUnsupported) return;
+    final inFlight = _processRefreshInFlight;
+    if (inFlight != null && _processRefreshSid == sid) {
+      _processTrailingRead = true;
+      return inFlight;
+    }
+    final fut = _doRefreshSessionProcesses(sid);
+    _processRefreshSid = sid;
+    _processRefreshInFlight = fut;
+    try {
+      await fut;
+    } finally {
+      // Only the read that still owns the slot may clear it: a newer
+      // conversation's read must not be unblocked by an old one finishing.
+      if (identical(_processRefreshInFlight, fut)) {
+        _processRefreshInFlight = null;
+        _processRefreshSid = null;
+        if (_processTrailingRead) {
+          // Something asked while this read was running (an event, a turn
+          // boundary), so that answer cannot describe what was asked. One
+          // trailing read settles it - and only after the slot is free, or it
+          // would join the very read that owed it.
+          _processTrailingRead = false;
+          unawaited(refreshSessionProcesses());
+        }
+      }
+    }
+  }
+
+  Future<void> _doRefreshSessionProcesses(String sid) async {
+    final seq = ++_processReadSeq;
+    final readBegan = DateTime.now();
+    Map<String, dynamic> res;
+    try {
+      // Same short timeout the host's own CLI tooling uses for this verb
+      // (`hermes_cli/gateway_tools.py`): a panel refresh must not sit on a
+      // hung request, because the in-flight guard would freeze the poll.
+      res = await _client.request('process.list', {'session_id': sid}, 5000);
+    } catch (error) {
+      if (_disposed || sid != _activeSessionId || seq < _processAppliedSeq) {
+        return; // stale: this read gets to report no verdict at all
+      }
+      _processAppliedSeq = seq;
+      if (error is GatewayError && _isUnknownMethod(error)) {
+        // Unknown method: definitive. A gateway without the verb gets no
+        // further requests, and the rows stay as the live events left them.
+        _processListUnsupported = true;
+      } else {
+        // A blip is not evidence about the process, and not a reason to stop
+        // watching it.
+        _processListFailures++;
+      }
+      _syncProcessPolling();
+      return;
+    }
+    if (_disposed || sid != _activeSessionId || seq < _processAppliedSeq) {
+      return; // stale after a switch, or an answer older than the last applied
+    }
+    _processAppliedSeq = seq;
+    _processListFailures = 0;
+    _processPollCount++;
+    _applyProcessRows(res['processes'], readBegan: readBegan);
+  }
+
+  /// Fold the host's answer into the panel.
+  ///
+  /// An answer that carries the declared `processes` key is authoritative for
+  /// this conversation, so a process the host no longer reports is dropped: the
+  /// registry keeps finished processes only briefly, and a row kept after the
+  /// host stopped listing it would be a phantom. An answer without the key (a
+  /// sparse or older reply) is treated as "no information": the rows are left to
+  /// the live events and the host report is forgotten, so a sparse reply cannot
+  /// keep a poll alive on its own.
+  /// [readBegan] is when this answer's read started. A row that reported itself
+  /// by live event AFTER that moment is newer than the answer: the answer cannot
+  /// describe it, so it is not treated as unlisted. Without that, a process that
+  /// spoke during the read window would be erased by the reply that began
+  /// before it spoke.
+  void _applyProcessRows(Object? value, {DateTime? readBegan}) {
+    if (value is! List) {
+      _processHostTotal = null;
+      _processHostRunning = null;
+      _processOverflow = 0;
+      _syncProcessPolling();
+      return;
+    }
+    final listed = value.whereType<Map>().toList();
+    final seen = <String>{};
+    var kept = 0;
+    var hostRunning = 0;
+    _processOverflow = 0;
+    for (final row in listed) {
+      final pid = (row['session_id'] ?? '').toString();
+      if (pid.isEmpty) continue;
+      final id = 'proc-$pid';
+      final status = (row['status'] ?? '').toString();
+      if (status == 'running') hostRunning++;
+      if (!_background.containsKey(id) && kept >= _maxTrackedActivity) {
+        // A bound on what this phone renders, regardless of what the host
+        // returns. The count survives; the detail does not.
+        _processOverflow++;
+        continue;
+      }
+      seen.add(id);
+      kept++;
+      final entry = _background.putIfAbsent(
+          id, () => BackgroundActivity(id: id, kind: 'process'));
+      final command = (row['command'] ?? '').toString().trim();
+      if (command.isNotEmpty) {
+        entry.label =
+            command.length <= 120 ? command : '${command.substring(0, 120)}…';
+      }
+      final tail =
+          (row['output_tail'] ?? row['output_preview'] ?? '').toString();
+      for (final line in tail.split('\n').reversed) {
+        final t = line.trim();
+        if (t.isNotEmpty) {
+          // A liveness line, not a log viewer: the panel shows the last word.
+          entry.detail = t.length <= 240 ? t : t.substring(t.length - 240);
+          break;
+        }
+      }
+      final running = status == 'running';
+      entry.running = running;
+      if (running) {
+        // The host reporting it alive supersedes an older note about this app
+        // losing its liveness source.
+        if (entry.note == 'idle since the last turn' ||
+            entry.note == 'tab closed; process still owned by the host') {
+          entry.note = '';
+        }
+        entry.failed = false;
+        entry.outcomeKnown = false;
+      } else {
+        // `exit_code` / `completion_reason` appear once the registry has
+        // observed the exit (`tools/process_registry.py`; a kill is recorded as
+        // `exit_code: -15` / `completion_reason: "killed"`). This is the honest
+        // completion wording the live pair can never give: a genuinely exiting
+        // process publishes no event at all.
+        final code = row['exit_code'];
+        final reason = (row['completion_reason'] ?? '').toString();
+        entry.note = code == null
+            ? (reason.isEmpty ? 'ended' : reason)
+            : 'exit $code${reason.isNotEmpty && reason != 'exited' ? ' ($reason)' : ''}';
+        // A non-zero exit is a failed job, and the row's glyph has to say so
+        // rather than showing a completion check next to "exit -15 (killed)".
+        entry.failed = code is int && code != 0;
+        entry.outcomeKnown = code is int;
+      }
+      entry.updatedAt = DateTime.now();
+    }
+    _background.removeWhere((id, e) =>
+        e.kind == 'process' &&
+        !seen.contains(id) &&
+        !(readBegan != null && e.updatedAt.isAfter(readBegan)));
+    _processHostGone
+      ..clear()
+      ..addAll(seen.where((id) => !(_background[id]?.running ?? false)));
+    _processHostTotal = listed.length;
+    _processHostRunning = hostRunning;
+    _pruneActivity();
+    _notify();
+    _syncProcessPolling();
+  }
+
+  /// The poll follows evidence, never intent. It runs while the host's own last
+  /// answer says a process is running, or while a turn is live AND that answer
+  /// proved the host tracks processes for this conversation; it stops when the
+  /// conversation has settled, when the host has no such verb, and when the
+  /// socket is not open. Transient read failures back off instead of either
+  /// stopping or hammering.
+  void _syncProcessPolling() {
+    final settled = _disposed ||
+        _processListUnsupported ||
+        _client.state != GwConnectionState.open;
+    final hostRunning = (_processHostRunning ?? 0) > 0;
+    // A row that claims to be running is evidence of a running process even when
+    // the host's last answer did not list it (this app learned about it from a
+    // live frame instead). Leaving the poll off would spin it forever.
+    final localRunning =
+        _background.values.any((e) => e.kind == 'process' && e.running);
+    // Discovery is a question to a host that has answered this verb at least
+    // once. A host that has never answered it has nothing to discover, and
+    // asking every 15s through every turn would be a poll on faith: it would
+    // hold a timer open in every conversation, on a phone, for a reply that
+    // cannot arrive. Turn end and re-attach still ask.
+    final discovering = !settled && _streaming && _processHostTotal != null;
+    if (settled || (!hostRunning && !localRunning && !discovering)) {
+      _processPollTimer?.cancel();
+      _processPollTimer = null;
+      _processPollArmed = null;
+      return;
+    }
+    final base = (hostRunning || localRunning)
+        ? processPollInterval
+        : processDiscoveryInterval;
+    final interval = _processListFailures == 0
+        ? base
+        : base * (1 << _processListFailures.clamp(0, 4));
+    if (_processPollTimer != null && _processPollArmed == interval) return;
+    _processPollTimer?.cancel();
+    _processPollArmed = interval;
+    _processPollTimer = Timer.periodic(interval, (_) {
+      unawaited(refreshSessionProcesses());
+    });
   }
 
   /// Take the activity state that a resume/create snapshot carries.
@@ -1847,6 +2180,10 @@ class ChatStore extends ChangeNotifier {
   StreamSubscription<GatewayEvent>? _eventSub;
   bool _disposed = false;
 
+  /// Teardown already happened. Anything still holding this store (a queued
+  /// continuation, a test) must not resurrect it or assume its timers are dead.
+  bool get isDisposed => _disposed;
+
   // ── Connection ─────────────────────────────────────────────────────
 
   Future<ProbeResult> probe() => _http.testConnection();
@@ -1945,6 +2282,10 @@ class ChatStore extends ChangeNotifier {
       // it (`todo_state`). It is not in the message rows, so this is the only
       // chance to show a plan that already exists.
       _hydrateActivityFromSnapshot(res);
+      // A background process may have started while this app was away, and the
+      // live event that would have shown it went to whoever was attached then.
+      // Ask the host what this conversation owns (its answer, not a replay).
+      unawaited(refreshSessionProcesses());
       // Keep the process alive so an idle backgrounded socket is not torn
       // down by the OS (the foreground service is the keep-alive, not a
       // turn lifetime).
@@ -2063,6 +2404,13 @@ class ChatStore extends ChangeNotifier {
       _lastStatusPollAt = 0;
       unawaited(reconcileActiveTurnStatus());
     }
+    // The poll belongs to an open socket. A reconnect episode must not leave a
+    // periodic read firing at a transport that cannot answer: every attempt
+    // counts as a failure and backs the cadence further out, so a socket that
+    // never returns keeps a timer alive on the phone indefinitely. A socket that
+    // did come back has to be allowed to start asking again while the evidence
+    // still says work is running.
+    _syncProcessPolling();
     if (!_disposed) notifyListeners();
   }
 
@@ -2527,6 +2875,9 @@ class ChatStore extends ChangeNotifier {
           }
           _ensureAssistantTail();
           _streaming = true;
+          // A background watcher announces nothing when it begins, so a live
+          // turn is worth a slow re-ask even before any process row exists.
+          _syncProcessPolling();
         }
         break;
       case 'message.delta':
@@ -3060,6 +3411,11 @@ class ChatStore extends ChangeNotifier {
     // A turn may have ended (possibly on ANOTHER client): re-read the active
     // session's goal so the persistent bar tracks set/park/pause/done/clear.
     unawaited(refreshGoal());
+    // Only worth a process poll if this conversation has process rows to keep
+    // current; `sessions.changed` fires on every session write in the host.
+    if (_background.values.any((e) => e.kind == 'process')) {
+      unawaited(refreshSessionProcesses());
+    }
 
     // Never discard a signal merely because this client is temporarily busy.
     // _finishTurn() and resumeSession's finally block retry the pending pull.
@@ -3318,6 +3674,12 @@ class ChatStore extends ChangeNotifier {
           if (entry.note.isEmpty) entry.note = 'idle since the last turn';
         }
       }
+      // Then let the host correct that fallback with its own answer: it knows
+      // whether the process is still running and, if it ended, why. A host that
+      // does not answer `process.list` leaves the settle above standing.
+      unawaited(refreshSessionProcesses());
+      // A turn ending also ends the reason to keep asking for discovery.
+      _syncProcessPolling();
       // The turn is over: anything the user queued for "after this one" runs
       // now. One attempt per turn end, so a failure leaves the message queued
       // and visible rather than losing it.
@@ -3618,6 +3980,15 @@ class ChatStore extends ChangeNotifier {
       // showed the previous conversation's goal over the new one. The new
       // conversation's own goal is read when its transcript lands.
       _activeGoal = null;
+      // The panel belongs to the conversation being left, exactly like its goal
+      // bar and its transcript. Until the resume reply arrives, the loading card
+      // names the NEW conversation while `_background` still holds the OLD one's
+      // rows: another conversation's command and output line under a title they
+      // do not belong to. Clearing here also cancels that poll, so nothing keeps
+      // asking about a conversation the user just left - which matters twice on a
+      // failed resume, where `_activeSessionId` never moves but the screen names
+      // the conversation that could not be opened.
+      _clearActivityState();
       // Name the conversation being opened NOW, not the one being left. The
       // loading card resolves its title from the stored id, which was only
       // assigned after the resume reply arrived, so it announced the PREVIOUS
@@ -3759,6 +4130,11 @@ class ChatStore extends ChangeNotifier {
         // session's (it may carry its own active goal).
         clearGoal();
         unawaited(refreshGoal());
+        // Deliberately no process read here. A successful resume already asked
+        // inside `_hydrateFromResume`; a FAILED one would ask about the
+        // conversation the user is not looking at, because `_activeSessionId`
+        // moves only when the resume succeeds. It also removed the second read
+        // every switch was paying for.
         unawaited(_refreshContextUsage());
         // A queue PAIRED to this conversation may have been waiting while it
         // was off screen. If the conversation is idle now, run it; if a turn
@@ -3788,6 +4164,12 @@ class ChatStore extends ChangeNotifier {
     _noteSnapshot(res);
     // The snapshot is also the only carrier of this conversation's task list.
     _hydrateActivityFromSnapshot(res);
+    // Background processes are the other thing a snapshot does NOT carry: the
+    // live frames that announced them went to whichever client was attached at
+    // the time (`write_json` routes a session-scoped event to one transport),
+    // and they are not replayed. Asking the host is the only way a process that
+    // started while this app was away shows up.
+    unawaited(refreshSessionProcesses());
     final messages = res['messages'];
     final hydratedRows = messages is List ? messages.length : 0;
     if (messages is List && messages.isNotEmpty) {
@@ -3884,6 +4266,7 @@ class ChatStore extends ChangeNotifier {
     if (res['running'] == true) {
       _streaming = true;
       _statusLine = 'Working…';
+      _syncProcessPolling();
     } else {
       _streaming = false;
       _statusLine = '';
@@ -4012,6 +4395,11 @@ class ChatStore extends ChangeNotifier {
       // it the turn installs no reasoning sink and the trace only appears when
       // the durable rows arrive.
       await _applySessionReasoningFlag(sid);
+      // Ask this runtime what it owns. A brand-new conversation normally has
+      // nothing, and getting that answer is the point: it is the evidence that
+      // the host tracks processes here, which is what lets a silent watcher
+      // started during the FIRST turn be found before that turn ends.
+      unawaited(refreshSessionProcesses());
       // Fresh transcript — nothing to scroll to yet; consume any pending jump
       // so a later first-message doesn't retrigger an open-jump.
       _pendingJumpToBottom = false;
@@ -4433,6 +4821,7 @@ class ChatStore extends ChangeNotifier {
           _streaming = true;
           _statusLine =
               activeStatus == 'starting' ? 'Starting…' : 'Working…';
+          _syncProcessPolling();
         } else if (_streaming && activeStatus == 'idle') {
           // Authoritative source says the turn is over. A lost terminal
           // event is repaired here; a queued follow-up turn re-marks
@@ -4500,6 +4889,16 @@ class ChatStore extends ChangeNotifier {
     // Task lists, delegations and side work belong to the conversation that
     // was just left, not the one being opened.
     _clearActivityState();
+    // Whether the host serves `process.list` is re-probed per conversation
+    // rather than carried over: a gateway can be replaced between attachments,
+    // and one conversation's answer says nothing about another's.
+    _processListUnsupported = false;
+    _processListFailures = 0;
+    _processHostTotal = null;
+    _processHostRunning = null;
+    _processOverflow = 0;
+    _processTrailingRead = false;
+    _processPollCount = 0;
   }
 
   /// Submit a message. Returns true when it reached the gateway (including
@@ -4594,6 +4993,7 @@ class ChatStore extends ChangeNotifier {
     _messages.add(optimistic);
     _streaming = true;
     _statusLine = 'Thinking…';
+    _syncProcessPolling();
     notifyListeners();
     // Snapshot the attachment refs being submitted so we remove ONLY these
     // after success — not refs added by a concurrent attach while in flight.
@@ -5409,6 +5809,10 @@ class ChatStore extends ChangeNotifier {
       _attachedStoredId = stored;
     }
     _noteSnapshot(res);
+    // Same reason as in createSession: this is the first turn of a conversation
+    // started here, and without one answer behind it the discovery cadence has
+    // nothing to stand on.
+    unawaited(refreshSessionProcesses());
     return sid;
   }
 
@@ -6424,6 +6828,8 @@ class ChatStore extends ChangeNotifier {
     _eventSub?.cancel();
     _requestSub?.cancel();
     _sessRefreshTimer?.cancel();
+    _processPollTimer?.cancel();
+    _processPollTimer = null;
     for (final t in _noticeTimers.values) {
       t.cancel();
     }

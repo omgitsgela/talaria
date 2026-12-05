@@ -222,6 +222,11 @@ class _DiagnosticsCardState extends State<_DiagnosticsCard> {
         'live work on screen': '${widget.store.todosSettled}/${widget.store.todos.length} tasks, '
             '${widget.store.subagents.length} delegated, '
             '${widget.store.backgroundTasks.length} side',
+        // Whether the panel's background-process rows came from the host's own
+        // `process.list` answer or only from live events. A phone that missed
+        // the events shows this, which is what separates "the host has nothing"
+        // from "this app never heard about it".
+        'background processes': widget.store.processesDiagnostics,
       };
 
   Future<void> _copyReport() async {

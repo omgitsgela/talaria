@@ -355,7 +355,13 @@ class _SideRow extends StatelessWidget {
           Padding(
             padding: const EdgeInsets.only(top: 3, right: 7),
             child: _StatusGlyph(
-                running: item.running, failed: false, pending: false),
+                running: item.running,
+                failed: item.failed,
+                // A row that stopped without anyone with authority saying how it
+                // ended - its read-only tab closed, a turn ended, the host simply
+                // stopped reporting it - is not a completion. Open circle: the
+                // glyph must not claim more than the evidence says.
+                pending: !item.running && !item.failed && !item.outcomeKnown),
           ),
           Expanded(
             child: Column(
