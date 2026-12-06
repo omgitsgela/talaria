@@ -1,12 +1,36 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
 
 import 'config.dart';
 import 'client.dart';
+
+/// What `GET /api/media` answered for one gateway-local image.
+///
+/// The distinction between the failure kinds is the point: a photo the host
+/// does not have, a photo it will not serve (type or size), and a read this app
+/// was not allowed to make need different words in the diagnostics line, and
+/// only the first two are the host's answer.
+class MediaBytes {
+  const MediaBytes(
+      {required this.ok,
+      this.bytes,
+      this.status,
+      this.detail = '',
+      this.mimeType = ''});
+
+  final bool ok;
+  final Uint8List? bytes;
+
+  /// HTTP status when the endpoint answered at all.
+  final int? status;
+  final String detail;
+  final String mimeType;
+}
 
 class ProbeResult {
   const ProbeResult({
@@ -236,6 +260,71 @@ class GatewayHttp {
       return const ProbeResult(ok: false, detail: 'WebSocket authentication or RPC validation failed');
     } finally {
       await ws.dispose();
+    }
+  }
+
+  /// GET /api/media?path=... — one gateway-local image, as bytes.
+  ///
+  /// Why this exists: a photo the user sent is stored on the host and the
+  /// durable transcript row names it by the staged server path
+  /// (`session_history.py::_build_persist_message_with_image_refs`). A phone
+  /// cannot read that disk, so a reloaded conversation used to show text only.
+  /// The gateway already exposes the honest read:
+  /// `hermes_cli/web_routers/files.py::get_media` answers
+  /// `{"data_url": "data:<mime>;base64,..."}` for a path inside its media roots,
+  /// extension-allowlisted and size-capped (25 MiB), and it is auth-gated by the
+  /// same bearer/`X-Hermes-Session-Token` gate this config already satisfies for
+  /// `GET /api/sessions`. Failures are reported, never swallowed into "no image":
+  /// 404 (gone), 413 (over the cap), 415 (type refused), 401/403 (not allowed)
+  /// are different answers for the diagnostics line.
+  Future<MediaBytes> mediaBytes(String path,
+      {Duration timeout = const Duration(seconds: 15)}) async {
+    if (path.trim().isEmpty) {
+      return const MediaBytes(ok: false, detail: 'empty path');
+    }
+    try {
+      final uri = Uri.parse(config.httpUrl('/api/media'))
+          .replace(queryParameters: {'path': path});
+      final res = await _client
+          .get(uri, headers: {..._headers(), 'Accept': 'application/json'})
+          .timeout(timeout);
+      if (res.statusCode != 200) {
+        return MediaBytes(
+            ok: false,
+            status: res.statusCode,
+            detail: 'HTTP ${res.statusCode}');
+      }
+      final body = _tryJson(res.body);
+      final dataUrl = body?['data_url'];
+      if (dataUrl is! String || dataUrl.isEmpty) {
+        return const MediaBytes(ok: false, status: 200, detail: 'no data_url');
+      }
+      final comma = dataUrl.indexOf(',');
+      final head = comma == -1 ? '' : dataUrl.substring(0, comma);
+      if (!head.startsWith('data:image/')) {
+        return const MediaBytes(ok: false, status: 200, detail: 'not an image');
+      }
+      if (!head.contains(';base64')) {
+        return const MediaBytes(
+            ok: false, status: 200, detail: 'image data is not base64');
+      }
+      final Uint8List bytes;
+      try {
+        bytes = base64Decode(dataUrl.substring(comma + 1));
+      } catch (_) {
+        return const MediaBytes(
+            ok: false, status: 200, detail: 'unreadable image data');
+      }
+      if (bytes.isEmpty) {
+        return const MediaBytes(ok: false, status: 200, detail: 'empty image');
+      }
+      final semi = head.indexOf(';');
+      return MediaBytes(
+          ok: true,
+          bytes: bytes,
+          mimeType: semi > 5 ? head.substring(5, semi) : 'image/*');
+    } catch (e) {
+      return MediaBytes(ok: false, detail: _netError(e));
     }
   }
 

@@ -1,3 +1,60 @@
+## 1.6.0
+
+### build 77
+Two reports from the device, one shared cause: state that a conversation owns
+was only ever received live, so switching away and back lost it.
+
+- **A delegated child survives a conversation switch.** The child's lifecycle is
+  relayed onto the parent session's sid (`tui_gateway/tool_progress.py`,
+  `_subagent_payload`), and `write_json` (`tui_gateway/server.py`) sends a
+  session-scoped frame to the ONE transport attached at that moment. The resume
+  snapshot carries `todo_state` and no child roster
+  (`session_registry.py::_attach_todo_state`), and relay frames are never
+  replayed — so the panel's Delegated section went blank on a switch and never
+  came back. The app now reads the host's own roster, the verb Hermes Desktop
+  already polls: `subagent.list` (`tui_gateway/methods_subagents.py`,
+  `SessionParams` → `SubagentListResult`), on create, on resume, on switch and
+  at turn end, always with the LIVE sid. A child that kept running while the
+  phone was away is back on screen, rebuilt from the host answer alone.
+- **A child that died while the app was away still appears.** The live roster
+  forgets an ended child entirely; `delegations` in the same reply is the durable
+  read of the async tasks that failed
+  (`tools/async_delegation.py::failed_delegations_for_session`). Those rows now
+  show as the failure they were, with the reported reason.
+- **Losing the source is not the same as finishing.** The host's live roster
+  drops a child the moment it ends, so a child this app knew only from a live
+  frame can simply stop being listed. Such a row stops claiming to run and draws
+  an open circle with a plain note — not a spinner, and not a completion check
+  nobody reported. A settle on absence alone gets confirmed by later reads, and a
+  child that spoke after the read began is newer than that answer.
+- **A sent photo survives a conversation switch, an eviction, and an app
+  restart.** The send path stages the photo with `image.attach_bytes` and the
+  durable row names it by the staged HOST path
+  (`session_history.py::_build_persist_message_with_image_refs`). The only bytes
+  this device ever had were the picker's, kept in the process-local
+  `AttachmentCache`, so after a switch the row rendered "Image unavailable" while
+  the host still had the file. The app now hydrates: each loaded row's
+  `@image:` refs are read back with `GET /api/media?path=…`
+  (`hermes_cli/web_routers/files.py::get_media` — auth-gated, media-root
+  restricted, extension-allowlisted, 25 MiB capped), which is the same gated REST
+  surface the conversation roster already uses, so no new credential handling.
+  One path is asked once per connection, a pass is capped at 12 reads, an inline
+  data URL or an http image the phone can reach itself is never proxied, and a
+  photo the host cannot serve stays as its row with an honest reason rather than
+  vanishing.
+- Settings → Diagnostics gained `delegated children` and `transcript photos`
+  lines next to `background processes` — read counts and the refusal kinds, so
+  "the host has nothing" can be told apart from "this app never asked".
+- **A retired read was removed.** `session.create` answers its stored key as
+  `stored_session_id`; the sidecar maps its internal `session_key` onto that name
+  (`methods_session.py::_create_session`) and nothing emits a reply field called
+  `session_key`. The dead fallback went, which is what
+  `scripts/check_result_shapes.py` asked for. (`session.resume` genuinely does
+  answer `session_key`; that site keeps its fallback.)
+
+786 tests green (22 new). Every fix was proved by reverting it and watching
+exactly its own tests fail.
+
 ## 1.5.9
 
 ### build 76

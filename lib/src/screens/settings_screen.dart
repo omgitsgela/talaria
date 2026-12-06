@@ -227,6 +227,11 @@ class _DiagnosticsCardState extends State<_DiagnosticsCard> {
         // the events shows this, which is what separates "the host has nothing"
         // from "this app never heard about it".
         'background processes': widget.store.processesDiagnostics,
+        // Same evidence rule for the other two things a viewer can miss: the
+        // delegated children (relayed frames went to one transport) and the
+        // photos the host still has but this device never asked for.
+        'delegated children': widget.store.subagentsDiagnostics,
+        'transcript photos': widget.store.imagesDiagnostics,
       };
 
   Future<void> _copyReport() async {

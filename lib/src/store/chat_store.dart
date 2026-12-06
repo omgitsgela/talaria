@@ -950,6 +950,16 @@ class ChatStore extends ChangeNotifier {
       // not sit at "accepted" once the relay moved past it.
       entry.status = 'running';
     }
+    if (entry.settled) {
+      // A terminal status from the relay IS a report of how the child ended.
+      entry.outcomeKnown = true;
+    }
+    if (ev.type != 'subagent.complete') {
+      // A live frame outranks the roster answer that stopped listing this child:
+      // the frame arrived after that read, so the child is in flight again.
+      entry.endedWithoutVerdict = false;
+      entry.note = '';
+    }
     final summary = (p['summary'] ?? '').toString().trim();
     if (summary.isNotEmpty) entry.summary = summary;
     entry.updatedAt = DateTime.now();
@@ -1042,6 +1052,7 @@ class ChatStore extends ChangeNotifier {
     // claims to be running, and something has to be scheduled to learn how it
     // ended. Without this the spinner sits until the next turn end or resume.
     _syncProcessPolling();
+    _syncSubagentPolling();
   }
 
   void _clearActivityState() {
@@ -1056,11 +1067,26 @@ class ChatStore extends ChangeNotifier {
     _subagents.clear();
     _background.clear();
     // Nothing to poll for once the rows are gone; a conversation switch must
-    // not leave a timer asking about the previous conversation's processes.
+    // not leave a timer asking about the previous conversation's processes or
+    // children.
     _processPollTimer?.cancel();
     _processPollTimer = null;
     _processPollArmed = null;
     _processHostGone.clear();
+    _subagentPollTimer?.cancel();
+    _subagentPollTimer = null;
+    _subagentPollArmed = null;
+    // A read in flight for the outgoing conversation must not paint the incoming
+    // one. The scope guard rejects the answer; clearing the slot here also lets
+    // the new conversation ask immediately instead of waiting out the old read.
+    _subagentRefreshInFlight = null;
+    _subagentRefreshSid = null;
+    _subagentTrailingRead = false;
+    _subagentConfirmReads = 0;
+    _subagentHostTotal = null;
+    _subagentHostRunning = null;
+    _subagentOverflow = 0;
+    _subagentReadCount = 0;
   }
 
   /// Bound the branch tables. A long delegation batch or a busy background
@@ -1390,6 +1416,462 @@ class ChatStore extends ChangeNotifier {
     _processPollTimer = Timer.periodic(interval, (_) {
       unawaited(refreshSessionProcesses());
     });
+  }
+
+  // ── Delegated children (panel hydration) ─────────────────────────────
+  //
+  // A child's lifecycle is relayed onto the PARENT session's sid, and
+  // `write_json` (`tui_gateway/server.py`) sends a session-scoped frame to the
+  // one transport attached at that moment. A viewer that switched to another
+  // conversation, or a phone the OS reaped overnight, never gets those frames
+  // back, and the resume snapshot carries only the task list
+  // (`_attach_todo_state`) — no child roster. So the panel lost its Delegated
+  // section on a switch and never got it back.
+  //
+  // The host's own roster is the read that fixes it, and the desktop uses it
+  // rather than the relay: `ui-tui/src/app/useMainApp.ts` polls `subagent.list`
+  // next to `process.list` and drops an answer whose sid it no longer shows
+  // (`agentRoster.ts::applyAgentSnapshot`). Same handler:
+  // `tui_gateway/methods_subagents.py` -> `_visible_subagent_records`, declared
+  // `SessionParams` -> `SubagentListResult {subagents, delegations}`.
+  String? _subagentRefreshSid;
+  Future<void>? _subagentRefreshInFlight;
+
+  /// A read was asked for while another was running, so the running one cannot
+  /// answer for it and the newer request is owed a read of its own.
+  bool _subagentTrailingRead = false;
+
+  /// Reads are sequenced: an answer for a conversation the user left, and one
+  /// that arrives after a newer answer, change nothing.
+  int _subagentReadSeq = 0;
+  int _subagentAppliedSeq = 0;
+
+  /// The host has no such verb (`-32601`). Definitive: stop asking, keep what
+  /// the live relay gave.
+  bool _subagentListUnsupported = false;
+
+  /// Consecutive transient read failures (a timeout, a socket blip). NOT a
+  /// refusal: the poll backs off rather than abandoning a running child.
+  int _subagentListFailures = 0;
+
+  /// The last VALID host answer, kept apart from the merged rows so Settings
+  /// speaks for the host and not for the app's own guess.
+  int? _subagentHostTotal;
+  int? _subagentHostRunning;
+  int _subagentOverflow = 0;
+
+  /// Reads still owed to confirm rows this app settled on absence alone. The
+  /// roster can miss a live child for one read (its lineage lookup reads the
+  /// session DB), so a settle is never final on a single answer.
+  int _subagentConfirmReads = 0;
+  int _subagentReadCount = 0;
+  Timer? _subagentPollTimer;
+  Duration? _subagentPollArmed;
+
+  /// How often to re-ask while the host itself says a child is running.
+  @visibleForTesting
+  Duration subagentPollInterval = const Duration(seconds: 5);
+
+  /// Diagnostics: what the host's own roster last said, in the host's terms.
+  /// Reports the READ count, not only the row count: a panel with rows cannot
+  /// distinguish "the host has none" from "this app never asked".
+  String get subagentsDiagnostics {
+    if (_subagentListUnsupported) return 'subagent.list unsupported by the host';
+    if (_subagentHostTotal == null) {
+      if (_subagentListFailures > 0) {
+        return 'subagent.list unanswered ($_subagentListFailures read failure(s))';
+      }
+      return 'subagent.list not answered yet';
+    }
+    final more = _subagentOverflow > 0 ? ' (+$_subagentOverflow not shown)' : '';
+    final failed =
+        _subagentListFailures > 0 ? ' $_subagentListFailures earlier failure(s)' : '';
+    final reads =
+        _subagentReadCount == 1 ? '1 read' : '$_subagentReadCount reads';
+    return '${_subagentHostRunning ?? 0} running of $_subagentHostTotal '
+        'listed after $reads$more$failed';
+  }
+
+  /// Ask the host which children this conversation owns.
+  ///
+  /// Best-effort and coalesced, but scoped to the conversation that asked: a
+  /// read in flight for a DIFFERENT conversation is not an answer for this one,
+  /// and an answer for a conversation that is no longer on screen changes
+  /// nothing.
+  Future<void> refreshSessionSubagents() async {
+    final sid = _activeSessionId;
+    if (sid == null || sid.isEmpty) return;
+    if (_client.state != GwConnectionState.open) return;
+    if (_subagentListUnsupported) return;
+    final inFlight = _subagentRefreshInFlight;
+    if (inFlight != null && _subagentRefreshSid == sid) {
+      _subagentTrailingRead = true;
+      return inFlight;
+    }
+    final fut = _doRefreshSessionSubagents(sid);
+    _subagentRefreshSid = sid;
+    _subagentRefreshInFlight = fut;
+    try {
+      await fut;
+    } finally {
+      // Only the read that still owns the slot may clear it.
+      if (identical(_subagentRefreshInFlight, fut)) {
+        _subagentRefreshInFlight = null;
+        _subagentRefreshSid = null;
+        if (_subagentTrailingRead) {
+          _subagentTrailingRead = false;
+          unawaited(refreshSessionSubagents());
+        }
+      }
+    }
+  }
+
+  Future<void> _doRefreshSessionSubagents(String sid) async {
+    final seq = ++_subagentReadSeq;
+    final readBegan = DateTime.now();
+    Map<String, dynamic> res;
+    try {
+      // Same short timeout the process-panel read uses: a panel refresh must not
+      // sit on a hung request, because the in-flight guard would freeze the poll.
+      res = await _client.request('subagent.list', {'session_id': sid}, 5000);
+    } catch (error) {
+      if (_disposed || sid != _activeSessionId || seq < _subagentAppliedSeq) {
+        return; // stale: this read gets to report no verdict at all
+      }
+      _subagentAppliedSeq = seq;
+      if (error is GatewayError && _isUnknownMethod(error)) {
+        _subagentListUnsupported = true;
+      } else {
+        _subagentListFailures++;
+      }
+      _syncSubagentPolling();
+      return;
+    }
+    if (_disposed || sid != _activeSessionId || seq < _subagentAppliedSeq) {
+      return;
+    }
+    _subagentAppliedSeq = seq;
+    _subagentListFailures = 0;
+    _subagentReadCount++;
+    _applySubagentRows(res['subagents'], res['delegations'], readBegan: readBegan);
+  }
+
+  /// Fold the host's roster into the panel.
+  ///
+  /// Unlike a process list, an absent child is NOT deleted: the live roster
+  /// forgets a child the moment it ends (`_active_subagents`), so a row this app
+  /// saw complete is real history, and the desktop keeps event rows the same way
+  /// (`agentRoster.ts::mergeAgentRoster`). A row still claiming to run while the
+  /// host no longer lists it stops claiming that, and says it has no verdict
+  /// rather than borrowing a completion check.
+  ///
+  /// [readBegan] is when this answer's read started: a row that reported itself
+  /// by live frame after that moment is newer than the answer, so the answer
+  /// cannot describe it.
+  void _applySubagentRows(Object? value, Object? delegations,
+      {DateTime? readBegan}) {
+    if (value is! List) {
+      // No declared roster: no information, and not a statement that nothing is
+      // running. Sparse answers must not erase real work.
+      _subagentHostTotal = null;
+      _subagentHostRunning = null;
+      _subagentOverflow = 0;
+      _syncSubagentPolling();
+      return;
+    }
+    final listed = value.whereType<Map>().toList();
+    final seen = <String>{};
+    var hostRunning = 0;
+    var kept = 0;
+    _subagentOverflow = 0;
+    for (final row in listed) {
+      // `subagent_id` is the roster's identity (`_SUBAGENT_SNAPSHOT_FIELDS`);
+      // `child_session_id` is the fallback the same reply offers.
+      final id = ((row['subagent_id'] ?? '').toString()).isNotEmpty
+          ? row['subagent_id'].toString()
+          : (row['child_session_id'] ?? '').toString();
+      if (id.isEmpty) continue;
+      final status = (row['status'] ?? '').toString();
+      if (status == 'running' || status == 'queued') hostRunning++;
+      if (!_subagents.containsKey(id) && kept >= _maxTrackedActivity) {
+        _subagentOverflow++;
+        continue;
+      }
+      seen.add(id);
+      kept++;
+      final started = row['started_at'];
+      final startedAt = started is num
+          ? DateTime.fromMillisecondsSinceEpoch((started * 1000).round())
+          : null;
+      final entry = _subagents.putIfAbsent(
+          id, () => SubagentActivity(id: id, startedAt: startedAt));
+      if (startedAt != null) entry.startedAt = startedAt;
+      final goal = (row['goal'] ?? '').toString().trim();
+      if (goal.isNotEmpty) entry.goal = goal;
+      final model = (row['model'] ?? '').toString();
+      if (model.isNotEmpty) entry.model = model;
+      final tool = (row['last_tool'] ?? '').toString();
+      if (tool.isNotEmpty) entry.toolName = tool;
+      final depth = row['depth'];
+      if (depth is num) entry.depth = depth.toInt();
+      final toolCount = row['tool_count'];
+      if (toolCount is num && toolCount.toInt() > entry.toolCount) {
+        // Monotonic like the desktop (`Math.max(s.tool_count, previous)`): a
+        // roster reply can be older than the relay frames already folded in.
+        entry.toolCount = toolCount.toInt();
+      }
+      if (status.isNotEmpty) {
+        if (SubagentActivity.terminalStatuses.contains(status)) {
+          entry.status = status;
+          entry.outcomeKnown = true;
+          entry.endedWithoutVerdict = false;
+          entry.note = '';
+        } else if (!entry.settled) {
+          // A live status in the roster can never un-settle a child this app
+          // already saw finish.
+          entry.status = status;
+          entry.endedWithoutVerdict = false;
+          entry.note = '';
+        }
+      }
+      entry.updatedAt = DateTime.now();
+    }
+    var settledThisRead = false;
+    for (final entry in _subagents.values) {
+      if (seen.contains(entry.id) || !entry.running) continue;
+      if (readBegan != null && entry.updatedAt.isAfter(readBegan)) continue;
+      entry.endedWithoutVerdict = true;
+      entry.outcomeKnown = false;
+      entry.note = 'the host no longer lists it; how it ended was not reported';
+      settledThisRead = true;
+    }
+    _applyFailedDelegations(delegations, budget: _maxTrackedActivity - kept);
+    // A settle on absence alone gets confirmed, so a roster reply that missed a
+    // live child for one read cannot end it for good.
+    _subagentConfirmReads = settledThisRead
+        ? 2
+        : (_subagentConfirmReads > 0 ? _subagentConfirmReads - 1 : 0);
+    _subagentHostTotal = listed.length;
+    _subagentHostRunning = hostRunning;
+    _pruneActivity();
+    _notify();
+    _syncSubagentPolling();
+  }
+
+  /// Failed async delegation tasks from the same reply. The live roster forgets
+  /// an ended child entirely; `delegations` is the durable read
+  /// (`tools/async_delegation.py::failed_delegations_for_session`, documented on
+  /// `SubagentListResult`), which is how a child that died while this app was
+  /// away still shows up — as the failure it was.
+  void _applyFailedDelegations(Object? value, {required int budget}) {
+    if (value is! List) return;
+    var kept = 0;
+    for (final row in value.whereType<Map>()) {
+      final delegation = (row['delegation_id'] ?? '').toString();
+      if (delegation.isEmpty) continue;
+      final index = row['task_index'] is num
+          ? (row['task_index'] as num).toInt()
+          : 0;
+      final id = '$delegation-$index';
+      if (_subagents.containsKey(id)) continue;
+      if (kept >= budget) {
+        _subagentOverflow++;
+        continue;
+      }
+      kept++;
+      final dispatched = row['dispatched_at'];
+      final completed = row['completed_at'];
+      final entry = SubagentActivity(
+        id: id,
+        status: (row['status'] ?? 'failed').toString(),
+        startedAt: dispatched is num
+            ? DateTime.fromMillisecondsSinceEpoch((dispatched * 1000).round())
+            : null,
+        updatedAt: completed is num
+            ? DateTime.fromMillisecondsSinceEpoch((completed * 1000).round())
+            : null,
+      );
+      entry.goal = (row['goal'] ?? '').toString().trim();
+      final error = (row['error'] ?? '').toString().trim();
+      // The durable row says which task failed; the panel says why.
+      entry.summary = error.isEmpty ? 'failed without a reported reason' : error;
+      entry.outcomeKnown = true;
+      _subagents[id] = entry;
+    }
+  }
+
+  /// The poll follows evidence, never intent: it runs while the host's last
+  /// answer says a child is running, while this app holds a row that claims to
+  /// be running, or while a settle still needs confirming. It stops when the
+  /// conversation settles, when the host has no such verb, and when the socket
+  /// is not open.
+  ///
+  /// There is deliberately no discovery cadence here, unlike `process.list`: a
+  /// delegated child announces itself on the relay (`subagent.spawn_requested`,
+  /// `subagent.start`) as soon as it starts, and the open/switch/turn-end reads
+  /// cover everything the relay missed. Holding a timer open in every idle
+  /// conversation would be a poll on faith.
+  void _syncSubagentPolling() {
+    final settled = _disposed ||
+        _subagentListUnsupported ||
+        _client.state != GwConnectionState.open;
+    final hostRunning = (_subagentHostRunning ?? 0) > 0;
+    final localRunning = _subagents.values.any((e) => e.running);
+    final confirming = !settled && _subagentConfirmReads > 0;
+    if (settled || (!hostRunning && !localRunning && !confirming)) {
+      _subagentPollTimer?.cancel();
+      _subagentPollTimer = null;
+      _subagentPollArmed = null;
+      return;
+    }
+    final interval = _subagentListFailures == 0
+        ? subagentPollInterval
+        : subagentPollInterval * (1 << _subagentListFailures.clamp(0, 4));
+    if (_subagentPollTimer != null && _subagentPollArmed == interval) return;
+    _subagentPollTimer?.cancel();
+    _subagentPollArmed = interval;
+    _subagentPollTimer = Timer.periodic(interval, (_) {
+      unawaited(refreshSessionSubagents());
+    });
+  }
+
+  // ── Transcript photos (hydration) ────────────────────────────────────
+  //
+  // A photo the user sent lives on the HOST: the send path stages it with
+  // `image.attach_bytes`, and the durable row names it with an
+  // `@image:<staged path>` token
+  // (`session_history.py::_build_persist_message_with_image_refs`). The only
+  // bytes the app had were the ones that came out of the picker, kept in the
+  // process-local `AttachmentCache` under that path — so a conversation switch,
+  // an eviction, or an app restart left the row rendering "Image unavailable",
+  // which is what was reported from the device. The host has the file the whole
+  // time and
+  // serves it (`http_service.dart::mediaBytes` -> `GET /api/media`); it simply
+  // was never asked.
+  //
+  // So hydration asks. Per connection, a path is asked about once; the bytes are
+  // path-keyed, so a later switch back finds them without a second read.
+
+  /// Reads issued by one hydration pass. A long transcript of photos must not
+  /// turn opening a conversation into a download.
+  static const int _maxImageFetchesPerPass = 12;
+
+  final Set<String> _imageTried = <String>{};
+  int _imageAsked = 0;
+  int _imageShown = 0;
+  int _imageUnavailable = 0;
+  int _imageTooLarge = 0;
+  Future<void>? _imageRefreshInFlight;
+  bool _imageTrailingPass = false;
+
+  /// Diagnostics, in the same spirit as the process and roster lines: a panel
+  /// that shows a photo cannot distinguish "the host has nothing" from "this app
+  /// never asked", so the read counts are reported, not only the result.
+  String get imagesDiagnostics {
+    if (_imageAsked == 0) return 'no photo refs asked';
+    final parts = <String>['$_imageShown shown of $_imageAsked asked'];
+    if (_imageUnavailable > 0) {
+      parts.add('$_imageUnavailable unavailable on the host');
+    }
+    if (_imageTooLarge > 0) parts.add('$_imageTooLarge too large to keep');
+    return 'photos: ${parts.join(', ')}';
+  }
+
+  /// True when the bubble can source this itself: an inline data URL or a real
+  /// http(s) link the phone can reach. Those must NOT be proxied through the
+  /// gateway (`/api/media` only reads this host's disk anyway).
+  static bool _imageIsSelfSourced(String src) {
+    if (src.startsWith('data:image/')) return true;
+    final uri = Uri.tryParse(src);
+    return uri != null &&
+        (uri.scheme == 'http' || uri.scheme == 'https') &&
+        uri.host.isNotEmpty;
+  }
+
+  /// Fetch any photos the loaded rows name that this device cannot draw yet.
+  ///
+  /// Public so a test (and a later retry path) can await one pass; the store
+  /// itself fires it unawaited after every hydration, which is what makes the
+  /// photos come back on their own.
+  Future<void> refreshTranscriptImages() async {
+    final sid = _activeSessionId;
+    if (sid == null || sid.isEmpty) return;
+    if (_client.state != GwConnectionState.open) return;
+    final inFlight = _imageRefreshInFlight;
+    if (inFlight != null) {
+      _imageTrailingPass = true;
+      return inFlight;
+    }
+    final fut = _doRefreshTranscriptImages(sid);
+    _imageRefreshInFlight = fut;
+    try {
+      await fut;
+    } finally {
+      if (identical(_imageRefreshInFlight, fut)) {
+        _imageRefreshInFlight = null;
+        if (_imageTrailingPass) {
+          _imageTrailingPass = false;
+          unawaited(refreshTranscriptImages());
+        }
+      }
+    }
+  }
+
+  Future<void> _doRefreshTranscriptImages(String sid) async {
+    final sources = <String>[];
+    final queued = <String>{};
+    for (final m in _messages) {
+      for (final ref in m.attachments) {
+        if (!ref.startsWith('@image:')) continue;
+        final src = ChatMessage.unwrapAttachmentRef(ref);
+        if (src.isEmpty || _imageIsSelfSourced(src)) continue;
+        if (_imageTried.contains(src) || !queued.add(src)) continue;
+        if (AttachmentCache.bytesFor(src) != null) continue;
+        if (sources.length >= _maxImageFetchesPerPass) break;
+        sources.add(src);
+      }
+      if (sources.length >= _maxImageFetchesPerPass) break;
+    }
+    if (sources.isEmpty) return;
+    var changed = false;
+    for (final src in sources) {
+      if (_disposed) return;
+      // The user moved on: stop spending, and let the new conversation's own
+      // hydration ask for ITS photos. Paths already asked stay asked.
+      if (sid != _activeSessionId) return;
+      _imageTried.add(src);
+      _imageAsked++;
+      final res = await _http.mediaBytes(src);
+      if (_disposed) return;
+      if (res.ok && res.bytes != null) {
+        final bytes = res.bytes!;
+        if (bytes.length > AttachmentCache.maxEntryBytes) {
+          // The cache will not hold this one, and pretending otherwise would
+          // promise a photo this device cannot draw.
+          _imageTooLarge++;
+        } else {
+          AttachmentCache.put(src, bytes);
+          _imageShown++;
+          changed = true;
+        }
+      } else {
+        _imageUnavailable++;
+      }
+    }
+    // Bytes are path-keyed, so a late answer is still true for the conversation
+    // that asked; only the repaint is gated on it still being on screen.
+    if (changed && !_disposed && sid == _activeSessionId) _notify();
+  }
+
+  /// A new connection may face a different host (or files that appeared since),
+  /// so the asked-once rule restarts at the connection boundary.
+  void _resetImageHydration() {
+    _imageTried.clear();
+    _imageAsked = 0;
+    _imageShown = 0;
+    _imageUnavailable = 0;
+    _imageTooLarge = 0;
+    _imageTrailingPass = false;
   }
 
   /// Take the activity state that a resume/create snapshot carries.
@@ -2215,6 +2697,9 @@ class ChatStore extends ChangeNotifier {
     unawaited(loadSessions());
     final stored = _activeStoredSessionId;
     if (stored != null && stored.isNotEmpty) {
+      // The transport went away and came back: this is a new connection, and the
+      // photos this app asked about belong to the old one's answer.
+      _resetImageHydration();
       await resumeSession(stored, silent: true);
     }
     _connectError = null;
@@ -2225,6 +2710,9 @@ class ChatStore extends ChangeNotifier {
   Future<void> connect() async {
     _connectError = null;
     _protocolProbed = false;
+    // A fresh connection may face a different host, or files that appeared since
+    // the last one, so the asked-once rule for transcript photos restarts here.
+    _resetImageHydration();
     notifyListeners();
     try {
       await _client.connect();
@@ -2256,8 +2744,14 @@ class ChatStore extends ChangeNotifier {
       }
       _activeSessionId = sid;
       _verifiedLiveSessionId = sid;
-      final stored = (res['stored_session_id'] ?? res['session_key'] ?? '')
-          .toString();
+      // `stored_session_id` is the only spelling this verb answers: the sidecar
+      // maps its internal `session_key` INTO that key
+      // (`tui_gateway/methods_session.py::_create_session`), and the canonical
+      // snapshot declares it. A `session_key` fallback here would be reading a
+      // field no create handler emits — `scripts/check_result_shapes.py` says so.
+      // (Resume genuinely does answer `session_key`; that site keeps its
+      // fallback.)
+      final stored = (res['stored_session_id'] ?? '').toString();
       _activeStoredSessionId = stored.isEmpty ? null : stored;
       _attachedStoredId = _activeStoredSessionId;
       // The authority's create answers with the resume snapshot. Recording it
@@ -2286,6 +2780,7 @@ class ChatStore extends ChangeNotifier {
       // live event that would have shown it went to whoever was attached then.
       // Ask the host what this conversation owns (its answer, not a replay).
       unawaited(refreshSessionProcesses());
+      unawaited(refreshSessionSubagents());
       // Keep the process alive so an idle backgrounded socket is not torn
       // down by the OS (the foreground service is the keep-alive, not a
       // turn lifetime).
@@ -3416,6 +3911,11 @@ class ChatStore extends ChangeNotifier {
     if (_background.values.any((e) => e.kind == 'process')) {
       unawaited(refreshSessionProcesses());
     }
+    // Children are the other per-conversation state a broadcast can change: a
+    // delegated branch can finish on another client, and its terminal frame went
+    // to that client's transport. Asked independently of the process rows, which
+    // have nothing to do with the roster.
+    if (_subagents.isNotEmpty) unawaited(refreshSessionSubagents());
 
     // Never discard a signal merely because this client is temporarily busy.
     // _finishTurn() and resumeSession's finally block retry the pending pull.
@@ -3509,6 +4009,9 @@ class ChatStore extends ChangeNotifier {
       if (_sameTranscript(fresh, _messages)) return;
       _mergeTextTranscript(fresh);
       notifyListeners();
+      // Rows this pull added may name photos the picker never handed this
+      // process. Same hydration as the resume path.
+      unawaited(refreshTranscriptImages());
     } catch (_) {
       // Best-effort. A later sessions.changed signal retries; do not create a
       // self-sustaining polling loop after one failed read.
@@ -3680,6 +4183,9 @@ class ChatStore extends ChangeNotifier {
       unawaited(refreshSessionProcesses());
       // A turn ending also ends the reason to keep asking for discovery.
       _syncProcessPolling();
+      // A delegated child that finished during the turn is authoritative from the
+      // host's roster, not from the frame that went to whoever was attached.
+      unawaited(refreshSessionSubagents());
       // The turn is over: anything the user queued for "after this one" runs
       // now. One attempt per turn end, so a failure leaves the message queued
       // and visible rather than losing it.
@@ -4170,6 +4676,11 @@ class ChatStore extends ChangeNotifier {
     // and they are not replayed. Asking the host is the only way a process that
     // started while this app was away shows up.
     unawaited(refreshSessionProcesses());
+    // The same gap applies to delegated children: the resume snapshot carries
+    // the task list (`_attach_todo_state`) and no child roster, and the frames
+    // that announced them went to one transport. So switching BACK to a
+    // conversation asks the host for its children rather than showing none.
+    unawaited(refreshSessionSubagents());
     final messages = res['messages'];
     final hydratedRows = messages is List ? messages.length : 0;
     if (messages is List && messages.isNotEmpty) {
@@ -4210,6 +4721,10 @@ class ChatStore extends ChangeNotifier {
         _messages.add(msg);
       }
     }
+    // The rows came back; their photos did not. Ask the host for the ones the
+    // loaded rows name, so a re-opened conversation shows its pictures again
+    // instead of "Image unavailable" text.
+    unawaited(refreshTranscriptImages());
     final info = res['info'];
     if (info is Map && info['model'] is String) {
       setLiveModel(info['model'] as String,
@@ -4400,6 +4915,9 @@ class ChatStore extends ChangeNotifier {
       // the host tracks processes here, which is what lets a silent watcher
       // started during the FIRST turn be found before that turn ends.
       unawaited(refreshSessionProcesses());
+      // A conversation created here has no children yet, and that answer is the
+      // baseline the later reads are compared against.
+      unawaited(refreshSessionSubagents());
       // Fresh transcript — nothing to scroll to yet; consume any pending jump
       // so a later first-message doesn't retrigger an open-jump.
       _pendingJumpToBottom = false;
@@ -4899,6 +5417,13 @@ class ChatStore extends ChangeNotifier {
     _processOverflow = 0;
     _processTrailingRead = false;
     _processPollCount = 0;
+    // Same re-probe for the child roster: one runtime's `-32601` must not
+    // silence the read forever, and one conversation's answer says nothing about
+    // the next one's.
+    _subagentListUnsupported = false;
+    _subagentListFailures = 0;
+    _subagentReadSeq = 0;
+    _subagentAppliedSeq = 0;
   }
 
   /// Submit a message. Returns true when it reached the gateway (including
@@ -5802,8 +6327,10 @@ class ChatStore extends ChangeNotifier {
     _noteExecutionGeneration(res);
     _activeSessionId = sid;
     _verifiedLiveSessionId = sid;
-    final stored = (res['stored_session_id'] ?? res['session_key'] ?? '')
-        .toString();
+    // Same as the connect-time create: `stored_session_id` is the only spelling
+    // `session.create` answers (`methods_session.py::_create_session` maps the
+    // sidecar's internal `session_key` onto that key).
+    final stored = (res['stored_session_id'] ?? '').toString();
     if (stored.isNotEmpty) {
       _activeStoredSessionId = stored;
       _attachedStoredId = stored;
@@ -5813,6 +6340,10 @@ class ChatStore extends ChangeNotifier {
     // started here, and without one answer behind it the discovery cadence has
     // nothing to stand on.
     unawaited(refreshSessionProcesses());
+    // Same reason as in createSession: this is the first turn of a conversation
+    // started here, and without one answer behind it the discovery cadence has
+    // nothing to stand on.
+    unawaited(refreshSessionSubagents());
     return sid;
   }
 
@@ -6830,6 +7361,8 @@ class ChatStore extends ChangeNotifier {
     _sessRefreshTimer?.cancel();
     _processPollTimer?.cancel();
     _processPollTimer = null;
+    _subagentPollTimer?.cancel();
+    _subagentPollTimer = null;
     for (final t in _noticeTimers.values) {
       t.cancel();
     }

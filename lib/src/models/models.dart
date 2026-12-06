@@ -981,6 +981,26 @@ class SubagentActivity {
   DateTime startedAt;
   DateTime updatedAt;
 
+  /// Why this row stopped claiming to run, in words, when the reason is not one
+  /// of the gateway's own status words. The host's live roster
+  /// (`tools/delegate_tool_registry.py::_active_subagents`, projected by
+  /// `tui_gateway/methods_subagents.py::_visible_subagent_records`) forgets a
+  /// child once it ends, and the terminal relay frame went to whichever
+  /// transport was attached at that moment (`server.py`, `write_json`). So a
+  /// child this app knew only from a live frame can simply stop being listed —
+  /// that says the work is over, not that it succeeded, and the panel says so.
+  String note = '';
+
+  /// Whether anything with authority said HOW this child ended. A terminal
+  /// status from the relay or the roster is that kind of answer; the host just
+  /// stopping listing it is not. The glyph draws a completion check only for the
+  /// first, mirroring `BackgroundActivity.outcomeKnown`.
+  bool outcomeKnown = true;
+
+  /// Set when the host's roster no longer lists a child this app still believed
+  /// was running: not running any more, with no reported outcome.
+  bool endedWithoutVerdict = false;
+
   /// Statuses that mean the branch is finished. Deliberately a wide net: an
   /// unknown word renders as "finished" rather than leaving a spinner forever.
   static const Set<String> terminalStatuses = {
@@ -1014,7 +1034,10 @@ class SubagentActivity {
   /// Accepted but not yet started.
   bool get pending => preStartStatuses.contains(status);
 
-  bool get running => !settled && !pending;
+  /// Work the host or the relay still has in flight for this child. A child the
+  /// roster stopped listing without a verdict is over, whatever status word the
+  /// last live frame happened to carry.
+  bool get running => !endedWithoutVerdict && !settled && !pending;
   bool get failed => const {'failed', 'error', 'timeout'}.contains(status);
 
   /// One-line description for the activity panel.

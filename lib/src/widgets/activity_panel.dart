@@ -283,10 +283,21 @@ class _SubagentRow extends StatelessWidget {
       if (item.toolCount > 0) '${item.toolCount} tools',
       if (item.apiCalls > 0) '${item.apiCalls} calls',
       if (item.taskCount > 1) 'task ${item.taskIndex + 1}/${item.taskCount}',
-      if (!item.running && !item.pending && item.status != 'completed')
+      // The gateway's own word for how it ended, when there is one. `endedWithoutVerdict`
+      // rows still carry the last live status word ("running"), and printing that
+      // under a row that is not running would contradict the glyph.
+      if (!item.running &&
+          !item.pending &&
+          !item.endedWithoutVerdict &&
+          item.status != 'completed')
         item.status,
     ];
     final summary = item.summary.split('\n').first;
+    // A child the host stopped listing without ever publishing a terminal status
+    // has an unknown outcome. Say which, rather than leaving a bare glyph.
+    final tail = item.endedWithoutVerdict && item.note.isNotEmpty
+        ? item.note
+        : summary;
     return Padding(
       padding: const EdgeInsets.only(left: 2, top: 3),
       child: Row(
@@ -297,7 +308,10 @@ class _SubagentRow extends StatelessWidget {
             child: _StatusGlyph(
                 running: item.running,
                 failed: item.failed,
-                pending: item.pending),
+                // An open circle for both "accepted, not started" and "the host
+                // stopped listing it and never said how it ended": the glyph must
+                // not claim more than the evidence says.
+                pending: item.pending || item.endedWithoutVerdict),
           ),
           Expanded(
             child: Column(
@@ -312,12 +326,12 @@ class _SubagentRow extends StatelessWidget {
                 ),
                 if (detail.isNotEmpty ||
                     item.pending ||
-                    (!item.running && summary.isNotEmpty))
+                    (!item.running && tail.isNotEmpty))
                   Text(
                     [
                       if (detail.isNotEmpty) detail.join(' · '),
                       if (item.pending) 'accepted, not started yet',
-                      if (!item.running && summary.isNotEmpty) summary,
+                      if (!item.running && tail.isNotEmpty) tail,
                     ].join(' — '),
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,

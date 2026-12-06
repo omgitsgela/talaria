@@ -468,6 +468,13 @@
     "session_id"
    ]
   },
+  "subagent.list": {
+   "canonical": null,
+   "legacy": [
+    "profile",
+    "session_id"
+   ]
+  },
   "subscription.preview": {
    "canonical": null,
    "legacy": [
