@@ -17,6 +17,7 @@ import '../widgets/context_meter.dart';
 import '../widgets/message_bubble.dart';
 import '../widgets/gateway_prompts.dart';
 import '../widgets/queued_prompt_strip.dart';
+import '../widgets/lost_turn_card.dart';
 import '../widgets/activity_panel.dart';
 import '../widgets/attachment_strip.dart';
 import '../media/image_attachment.dart';
@@ -2474,6 +2475,18 @@ class _ComposerState extends State<_Composer> {
                 onSubmit: (value, requestId) =>
                     store.respondValue(value, requestId: requestId),
               ),
+            // A turn the gateway lost across a restart blocks everything queued
+            // behind it, and this is the only way to un-block it from a phone.
+            // Mounted in the composer column, NOT inside the transcript area: an
+            // empty or still-loading transcript must never hide the control the
+            // user needs to escape the state (the trap this app has hit before).
+            LostTurnCard(
+              visible: store.pausedOnLostTurn,
+              lostText: store.lostAdmission?.text ?? '',
+              queuedBehind: store.queuedBehindLostTurn,
+              busy: store.discardingLostAdmission,
+              onDiscard: () => unawaited(store.discardLostAdmission()),
+            ),
             QueuedPromptStrip(
               prompts: store.queuedPrompts,
               editingId: store.editingQueuedId,
@@ -2809,12 +2822,23 @@ class _SessionDot extends StatelessWidget {
       case 'needs-input':
         color = const Color(0xFFE0A800); // amber
         filled = true;
+      case 'stalled':
+        // A conversation whose queue is blocked by a turn the gateway lost
+        // across a restart. Amber, like "needs input", because it does — but an
+        // OPEN ring, because nothing is running: rendering this as `working`
+        // (a spinner) is what made the stall look like progress on the phone.
+        color = const Color(0xFFE0A800); // amber
+        filled = false;
       default:
         color = cs.outlineVariant;
         filled = false;
     }
     return Semantics(
-      label: state == 'needs-input' ? 'Needs input' : 'Idle',
+      label: switch (state) {
+        'needs-input' => 'Needs input',
+        'stalled' => 'Paused: a turn was lost',
+        _ => 'Idle',
+      },
       child: Container(
         width: state == 'idle' ? 7 : 9,
         height: state == 'idle' ? 7 : 9,

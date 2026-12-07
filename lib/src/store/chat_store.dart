@@ -230,6 +230,107 @@ class ChatStore extends ChangeNotifier {
     }
   }
 
+  // ── admissions the gateway has admitted but not finished ────────────
+  //
+  /// Null means this app has NO information about the conversation's admissions.
+  /// The distinction matters as much as the rows: `pending` absent from a reply
+  /// teaches nothing, while `pending: []` is positive evidence that nothing is
+  /// blocking the conversation. Collapsing the two would hide the Discard
+  /// control on every reply that happens not to carry the key.
+  List<ServerPendingAdmission>? _serverPending;
+
+  /// One retire request at a time, so a double tap cannot send two.
+  bool _retiringAdmission = false;
+
+  /// Admissions the gateway reported for the conversation on screen. Empty when
+  /// nothing has been read yet; check [serverPendingKnown] for the difference.
+  List<ServerPendingAdmission> get serverPending =>
+      List.unmodifiable(_serverPending ?? const <ServerPendingAdmission>[]);
+
+  /// Whether the last read actually said anything about admissions.
+  bool get serverPendingKnown => _serverPending != null;
+
+  /// The turn lost across an owner restart, if the host reported one.
+  ServerPendingAdmission? get lostAdmission {
+    for (final row in _serverPending ?? const <ServerPendingAdmission>[]) {
+      if (row.lost) return row;
+    }
+    return null;
+  }
+
+  /// True when the gateway's drain is refusing this conversation's whole queue
+  /// because of a lost turn at its head (`session_authority.py`).
+  bool get pausedOnLostTurn => lostAdmission != null;
+
+  /// The user's own messages waiting behind that lost turn.
+  int get queuedBehindLostTurn =>
+      (_serverPending ?? const <ServerPendingAdmission>[]).where((r) => r.queued).length;
+
+  bool get discardingLostAdmission => _retiringAdmission;
+
+  /// Whether the host's own admission list shows a turn actually claimed and
+  /// running (`started`). That outranks the pause for the working indicator: a
+  /// lost row can still be on the list while a NEW turn runs behind it.
+  bool get _pendingShowsLiveTurn =>
+      (_serverPending ?? const <ServerPendingAdmission>[]).any((r) => r.started);
+
+  /// The one condition under which this conversation may be called stalled.
+  ///
+  /// The admission list is the host's answer, and it can LAG a turn that has
+  /// already started publishing on the relay. So a working flag backed by
+  /// `active_list` saying `working` outranks it: hiding a live turn would trade
+  /// one dishonesty for another. Note that `_streaming` can no longer be set
+  /// from the `starting` projection while paused (see
+  /// [reconcileActiveTurnStatus]), which is what makes this safe rather than
+  /// circular.
+  bool get _pausedWithNothingLive =>
+      pausedOnLostTurn && !_pendingShowsLiveTurn && !_streaming;
+
+  /// Record the admissions a snapshot or a `session.info` frame names.
+  ///
+  /// Three sources, one writer: the resume snapshot (`CanonicalSnapshot.pending`)
+  /// and its twin on the create reply, plus every `session.info` frame the
+  /// authority publishes when it admits, cancels or resolves a turn
+  /// (`_publish_pending`). A frame that carries no `pending` key (a model pick,
+  /// a policy refresh) must leave the answer from a real frame alone.
+  void _notePending(Map<String, dynamic> res) {
+    if (!res.containsKey('pending')) return;
+    final raw = res['pending'];
+    if (raw is! List) return;
+    final rows = ServerPendingAdmission.parseList(raw);
+    // A NON-EMPTY list this parser cannot read is a foreign or renamed row
+    // shape, not an empty queue, and treating it as empty would hide the one
+    // control the user needs. (Checked against this tree: the legacy
+    // `tui_gateway` half does not publish a `pending` key at all — grep found
+    // only `session_lifecycle.py`, which instead REFUSES a legacy turn when the
+    // canonical ledger holds `unknown` work and names the way out in its
+    // message. So the shape this guard protects against is hypothetical today;
+    // it costs one line and the failure mode it prevents is the whole bug.)
+    // An EMPTY list stays real evidence, because that is what a canonical
+    // gateway answers for "nothing is blocked".
+    if (rows.isEmpty && raw.isNotEmpty) return;
+    final before = _serverPending;
+    if (before != null &&
+        before.length == rows.length &&
+        _listEquals(before.map((r) => r.admissionId).toList(),
+            rows.map((r) => r.admissionId).toList()) &&
+        _listEquals(before.map((r) => r.status).toList(),
+            rows.map((r) => r.status).toList())) {
+      _serverPending = rows;
+      return;
+    }
+    _serverPending = rows;
+    _notify();
+  }
+
+  static bool _listEquals(List<String> a, List<String> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
+
   void _noteMutationRevision(String sid, Map<String, dynamic> res) {
     final raw = res['revision'];
     if (raw is! num) return;
@@ -518,6 +619,11 @@ class ChatStore extends ChangeNotifier {
   /// pending-attention state on top of the last gateway-reported status.
   String get activeSessionState {
     if (_pendingRequest != null) return 'needs-input';
+    // The host's admission list outranks every projection: a conversation whose
+    // queue is blocked by a turn the gateway lost across a restart is neither
+    // working nor idle, and a spinner over it is the exact state that made this
+    // bug unreadable on the phone.
+    if (_pausedWithNothingLive) return 'stalled';
     if (_streaming) return 'working';
     if (_activeSessionId != null && _activeStoredSessionId == null) return 'draft';
     switch (_lastGatewayStatus) {
@@ -2761,6 +2867,12 @@ class ChatStore extends ChangeNotifier {
       // and got `unknown_method` from a gateway that serves the authority.
       _noteSnapshot(res);
       _noteExecutionGeneration(res);
+      // The create reply IS the resume snapshot, and the task list is not the
+      // only thing on it: `pending` names a turn the previous owner died holding
+      // (`recover_session_inputs`), which blocks the whole queue behind it. Read
+      // it here so a conversation opened onto that state is recognised as
+      // blocked rather than shown as freshly idle.
+      _notePending(res);
       _messages.clear();
       _transcriptEpoch++;
       _streaming = false;
@@ -3658,6 +3770,11 @@ class ChatStore extends ChangeNotifier {
         break;
       case 'session.info':
       case 'session.usage':
+        // The authority republishes the admission list on every admit, cancel
+        // and resolve, so this is how a discard made on Desktop (or by another
+        // phone) un-blocks the card here without a reload. A frame with no
+        // `pending` key (a model pick, a policy refresh) says nothing about it.
+        if (sid == _activeSessionId) _notePending(ev.payload);
         if (sid == _activeSessionId) {
           final nextContext = _usageFrom(ev.payload);
           if (nextContext != _context) {
@@ -4495,6 +4612,13 @@ class ChatStore extends ChangeNotifier {
       // failed resume, where `_activeSessionId` never moves but the screen names
       // the conversation that could not be opened.
       _clearActivityState();
+      // And its admissions. A lost turn belongs to the conversation that had
+      // it: carrying it onto another conversation would offer a Discard button
+      // for a queue the user is not looking at. Deliberately NOT cleared by
+      // `_resetTrackedStatus()` or a failed re-resume of the SAME conversation,
+      // where keeping the last answer is what keeps the escape control on
+      // screen while the network is bad.
+      _serverPending = null;
       // Name the conversation being opened NOW, not the one being left. The
       // loading card resolves its title from the stored id, which was only
       // assigned after the resume reply arrived, so it announced the PREVIOUS
@@ -4668,6 +4792,11 @@ class ChatStore extends ChangeNotifier {
 
   void _hydrateFromResume(Map<String, dynamic> res) {
     _noteSnapshot(res);
+    // The admissions the host still holds. A turn that its owner died holding
+    // comes back `unknown`, and the gateway refuses to run ANYTHING behind it
+    // until a human discards it; a viewer that never reads this key shows a
+    // working conversation that can never reply, and no way out.
+    _notePending(res);
     // The snapshot is also the only carrier of this conversation's task list.
     _hydrateActivityFromSnapshot(res);
     // Background processes are the other thing a snapshot does NOT carry: the
@@ -4785,6 +4914,14 @@ class ChatStore extends ChangeNotifier {
     } else {
       _streaming = false;
       _statusLine = '';
+    }
+    // A snapshot that reports no running turn but DOES hold a turn lost across
+    // an owner restart is not "idle with a queue": it is paused, and the queue
+    // will not move. Nothing here may paint a working indicator over that.
+    if (pausedOnLostTurn && !_pendingShowsLiveTurn && res['running'] != true) {
+      _streaming = false;
+      _statusLine = '';
+      _sealPendingTranscript();
     }
     // The gateway replays unresolved input requests on resume
     // (pending_clarify / pending_approval) — a session parked on a clarify
@@ -5326,6 +5463,19 @@ class ChatStore extends ChangeNotifier {
         if (stored.isNotEmpty && stored != id) states[stored] = dot;
         if (id == sid) activeStatus = status;
       }
+      // `session_active_list.py::_status` has no word for a paused FIFO: a turn
+      // lost across an owner restart with anything queued behind it reports
+      // `starting`, simply because a queued row exists. Projecting that onto a
+      // working pill is the lie this round exists to remove — the host's own
+      // admission list outranks the projection.
+      final pausedHere = pausedOnLostTurn && !_pendingShowsLiveTurn;
+      if (pausedHere && !_streaming) {
+        // The drawer dot says "working" for `starting` too, so a paused
+        // conversation looks busy there as well. Name the real state.
+        for (final key in [_activeSessionId, _activeStoredSessionId]) {
+          if (key != null && states.containsKey(key)) states[key] = 'stalled';
+        }
+      }
       _sessionDotStates
         ..clear()
         ..addAll(states);
@@ -5333,21 +5483,24 @@ class ChatStore extends ChangeNotifier {
         _activeSessionSeenLive = true;
         _lastGatewayStatus = activeStatus;
         if (!_streaming &&
-            (activeStatus == 'working' || activeStatus == 'starting')) {
+            (activeStatus == 'working' ||
+                (activeStatus == 'starting' && !pausedHere))) {
           // A turn started elsewhere (another client, a queued-prompt drain,
           // cron): reflect it — its events will keep the flag alive.
           _streaming = true;
           _statusLine =
               activeStatus == 'starting' ? 'Starting…' : 'Working…';
           _syncProcessPolling();
-        } else if (_streaming && activeStatus == 'idle') {
+        } else if (_streaming &&
+            (activeStatus == 'idle' ||
+                (activeStatus == 'starting' && pausedHere))) {
           // Authoritative source says the turn is over. A lost terminal
           // event is repaired here; a queued follow-up turn re-marks
           // working on the next poll when the drain starts.
           _streaming = false;
           _statusLine = '';
         }
-        if (activeStatus == 'idle') {
+        if (activeStatus == 'idle' || (activeStatus == 'starting' && pausedHere)) {
           // A turn that was STOPPED, here or on another client, may never
           // deliver its terminal event. Seal whatever it left open, so a row
           // that was interrupted keeps neither the working indicator nor a
@@ -5595,14 +5748,42 @@ class ChatStore extends ChangeNotifier {
         // working indicator (or a status line) onto a conversation the user
         // switched to while this request was in flight.
         if (!_isSameSendTarget(sendStored, sendSid)) return true;
+        final queuedStatus = (res['status'] ?? '').toString();
+        if (queuedStatus == 'queued' && pausedOnLostTurn) {
+          // The gateway ADMITTED this message and will not run it: the drain
+          // refuses the whole FIFO while a lost turn sits at its head
+          // (`session_authority.py`). Promising that it "will run when the
+          // current turn finishes" is false, and painting a working indicator
+          // over a conversation that cannot run is the exact state this round
+          // exists to fix.
+          _streaming = false;
+          _statusLine = 'Queued behind a lost turn — discard it to continue';
+          // The keep-alive notification said "a turn is running" on the way out.
+          // Once the host's own answer says nothing can run, put the true state
+          // on it rather than leaving a working claim on the notification bar.
+          unawaited(_fg.start(
+              title: 'Hermes is paused',
+              text: 'A turn was lost when the gateway restarted. Discard it to '
+                  'continue.'));
+          if (!_disposed) notifyListeners();
+          return true;
+        }
         _streaming = true;
-        final status = (res['status'] ?? '').toString();
+        final status = queuedStatus;
         if (status == 'steered') {
           _statusLine = 'Steer queued — arrives after the next tool call';
         } else if (status == 'redirected') {
           _statusLine = 'Turn redirected';
         } else if (status == 'queued') {
           _statusLine = 'Queued — will run when the current turn finishes';
+          // The keep-alive notification was written on the way out and claimed
+          // "a turn is running on your gateway". This send was admitted BEHIND
+          // the turn that is actually running, and if the user is looking at
+          // their phone's notification shade that is the sentence they read
+          // most, so it has to describe what this message is doing.
+          unawaited(_fg.start(
+              title: 'Message queued',
+              text: 'Hermes is finishing the current turn first.'));
         } else {
           // "streaming" (fresh turn) — keep the thinking indicator, and mark
           // the turn boundary so the reasoning counters roll at this turn's
@@ -5721,6 +5902,234 @@ class ChatStore extends ChangeNotifier {
       unawaited(reconcileActiveTurnStatus());
     }
     return ok;
+  }
+
+  // ── Retiring an admission the host is stuck on ──────────────────────
+  //
+  /// Discard the turn the gateway lost across an owner restart, so the queue
+  /// behind it can run again (`prompt.resolve_unknown`).
+  ///
+  /// This is the phone's equivalent of Hermes Desktop's Discard
+  /// (`ui-tui/src/hooks/useQueue.ts::cancelServerRow`). It is never automatic:
+  /// the gateway makes acknowledging a lost turn an operator decision (its own
+  /// docstring: "Never requeues the lost input"), and the ACP adapter posts a
+  /// notice telling the human to `/discard` instead of resolving it
+  /// (`tests/acp_adapter/test_acp_reattach_unknown_notice.py`). An app that
+  /// "helpfully" resolved it would quietly delete a turn the user may well want
+  /// to send again, which is exactly the input the gateway is asking for.
+  Future<bool> discardLostAdmission({String? admissionId}) =>
+      _retireAdmission(admissionId: admissionId, resolveUnknown: true);
+
+  /// Withdraw one of the user's own queued rows (`prompt.cancel`, i.e.
+  /// `PromptCancelParams`). Only a `queued` row is cancellable:
+  /// `_admission_store.py::cancel_session_input` refuses an `unknown` row with
+  /// `unknown_execution`, so a row that went lost between the read and the tap
+  /// is re-triaged to the resolve verb rather than reporting the gateway's word.
+  Future<bool> cancelServerAdmission(String admissionId) =>
+      _retireAdmission(admissionId: admissionId, resolveUnknown: false);
+
+  ServerPendingAdmission? _pendingRow(String? id) {
+    if (id == null || id.isEmpty) return null;
+    for (final row in _serverPending ?? const <ServerPendingAdmission>[]) {
+      if (row.admissionId == id) return row;
+    }
+    return null;
+  }
+
+  void _dropPendingRow(String id) {
+    final list = _serverPending;
+    if (list == null) return;
+    _serverPending = list.where((r) => r.admissionId != id).toList();
+    _notify();
+  }
+
+  /// The pause is over when the host says it is: either this reply, or the next
+  /// `session.info`/resume whose `pending` no longer lists the row.
+  void _afterRetiredAdmission(String id) {
+    _dropPendingRow(id);
+    for (final key in _gatewayNotices.keys.toList()) {
+      if (key.startsWith('lost-') && key.endsWith(id)) {
+        _gatewayNotices.remove(key);
+        _noticeTimers.remove(key)?.cancel();
+      }
+    }
+    // Resolving a lost turn writes an assistant boundary row into the durable
+    // transcript saying the turn was lost and can be sent again
+    // (`_admission_owner.py`), and bumps the revision. Pull it, so the user can
+    // see what the discard actually did rather than watching a row vanish.
+    // Arm the pending signal FIRST: this pull clears it when it runs, and if it
+    // bails (a load in flight, a turn that just started) the flag is what keeps
+    // the signal alive for `_finishTurn`/resume to retry.
+    _sessRefreshPending = true;
+    unawaited(_refreshActiveFromHistory());
+    _lastStatusPollAt = 0;
+    unawaited(reconcileActiveTurnStatus());
+  }
+
+  Future<bool> _retireAdmission({
+    required String? admissionId,
+    required bool resolveUnknown,
+  }) async {
+    var sid = _activeSessionId;
+    if (sid == null || sid.isEmpty) return false;
+    if (_client.state != GwConnectionState.open) {
+      _fail('Not connected, so that turn could not be discarded.');
+      return false;
+    }
+    if (_retiringAdmission) return false;
+    // Resolve the row at TAP TIME from this store's own answer, never from a
+    // copy the widget captured: rows settle and move, and a stale copy would
+    // present a stale fence.
+    var row = resolveUnknown
+        ? (admissionId == null ? lostAdmission : _pendingRow(admissionId))
+        : _pendingRow(admissionId);
+    if (row == null && resolveUnknown && _serverPending != null) {
+      // The card on screen may predate a discard made on another client. One
+      // silent re-read decides that; a card for a row the host no longer holds
+      // is itself a lie and goes away.
+      await resumeSession(_activeStoredSessionId ?? sid, silent: true);
+      sid = _activeSessionId ?? sid;
+      row = admissionId == null ? lostAdmission : _pendingRow(admissionId);
+      if (row == null) return false;
+    }
+    if (row == null) return false;
+    if (!resolveUnknown && !row.queued && !row.lost) {
+      // A `started` row is a live turn: interrupting it is what Stop is for.
+      _fail('That turn is running. Use Stop to interrupt it.');
+      return false;
+    }
+    _retiringAdmission = true;
+    _notify();
+    var ok = false;
+    try {
+      ok = row.lost
+          ? await _resolveUnknownRow(sid, row)
+          : await _cancelQueuedRow(sid, row);
+    } finally {
+      if (!_disposed) {
+        _retiringAdmission = false;
+        _notify();
+      }
+    }
+    return ok;
+  }
+
+  Future<bool> _resolveUnknownRow(String sid, ServerPendingAdmission row,
+      {bool retried = false}) async {
+    final fence = row.executionGeneration;
+    if (fence == null) {
+      // The handler fences on an int (`session_controls.py::resolve_unknown`).
+      // Sending a guess buys a refusal and tells the user nothing.
+      _showNotice(GatewayNotice(
+        key: 'lost-fence-${row.admissionId}',
+        text: 'This app has not been told which turn was lost, so it cannot '
+            'discard it.',
+        detail: 'Reopen the conversation, or discard it in Hermes Desktop.',
+        level: 'warn',
+      ));
+      _notify();
+      return false;
+    }
+    try {
+      await _client.request('prompt.resolve_unknown', {
+        'session_id': sid,
+        'admission_id': row.admissionId,
+        'execution_generation': fence,
+      });
+      _afterRetiredAdmission(row.admissionId);
+      return true;
+    } catch (e) {
+      return await _retireRefusal(e, sid, row,
+          retried: retried, asResolve: true);
+    }
+  }
+
+  Future<bool> _cancelQueuedRow(String sid, ServerPendingAdmission row,
+      {bool retried = false}) async {
+    try {
+      await _client.request(
+          'prompt.cancel', {'session_id': sid, 'admission_id': row.admissionId});
+      _afterRetiredAdmission(row.admissionId);
+      return true;
+    } catch (e) {
+      // The row went lost between the read and the tap. The answer the user
+      // needs is the resolve verb, not the gateway's internal reason word.
+      if (e is GatewayError && e.refusalReason == 'unknown_execution') {
+        await resumeSession(_activeStoredSessionId ?? sid, silent: true);
+        final fresh = _pendingRow(row.admissionId);
+        if (fresh == null) {
+          _dropPendingRow(row.admissionId);
+          return false;
+        }
+        if (fresh.lost) {
+          return _resolveUnknownRow(_activeSessionId ?? sid, fresh,
+              retried: retried);
+        }
+      }
+      return await _retireRefusal(e, sid, row,
+          retried: retried, asResolve: false);
+    }
+  }
+
+  Future<bool> _retireRefusal(Object e, String sid, ServerPendingAdmission row,
+      {required bool retried, required bool asResolve}) async {
+    final code = e is GatewayError ? e.code : null;
+    final reason = e is GatewayError ? e.refusalReason : '';
+    final word = e is GatewayError ? e.message : '';
+    if (code == -32601 || word.contains('unknown method')) {
+      // An owner that predates the verb (or the legacy sidecar half). The
+      // control stays up: the user still has to be told where the escape is.
+      _showNotice(GatewayNotice(
+        key: 'lost-noverb-${row.admissionId}',
+        text: 'This gateway will not let the phone discard that turn.',
+        detail: 'Discard it in Hermes Desktop, or run '
+            '`hermes sessions discard` on the gateway machine.',
+        level: 'warn',
+      ));
+      _notify();
+      return false;
+    }
+    if (reason == 'stale_generation') {
+      if (retried) {
+        _fail('That turn changed while this app was discarding it. '
+            'Try again in a moment.');
+        return false;
+      }
+      // Mirror interrupt(): the one honest repair for a refused fence is to
+      // re-read a snapshot and retry with what it says NOW, never to retry the
+      // same value.
+      await resumeSession(_activeStoredSessionId ?? sid, silent: true);
+      final fresh = _pendingRow(row.admissionId);
+      if (fresh == null) {
+        _dropPendingRow(row.admissionId);
+        return false;
+      }
+      if (fresh.started) {
+        _fail('That turn is running now.');
+        return false;
+      }
+      return fresh.lost
+          ? await _resolveUnknownRow(_activeSessionId ?? sid, fresh,
+              retried: true)
+          : await _cancelQueuedRow(_activeSessionId ?? sid, fresh,
+              retried: true);
+    }
+    if (reason == 'not_found') {
+      _dropPendingRow(row.admissionId);
+      _showNotice(GatewayNotice(
+        key: 'lost-gone-${row.admissionId}',
+        text: 'That turn has already finished or gone away.',
+        level: 'info',
+      ));
+      _notify();
+      return false;
+    }
+    // permission_denied, invalid_params, or a transport failure: keep the card
+    // (the user still needs the control) and say why in the gateway's words.
+    _fail(asResolve
+        ? 'Could not discard the lost turn${reason.isEmpty ? '' : ': $reason'}'
+        : 'Could not cancel that message${reason.isEmpty ? '' : ': $reason'}');
+    return false;
   }
 
   // ── Slash commands ─────────────────────────────────────────────────
@@ -6202,6 +6611,12 @@ class ChatStore extends ChangeNotifier {
   Future<void> _drainQueuedPrompts() async {
     if (_drainingQueued) return;
     if (_streaming) return;
+    if (pausedOnLostTurn) return;
+    // Nothing the drain does can succeed while a lost turn sits at the head of
+    // the host's FIFO: the gateway refuses the claim
+    // (`session_authority.py::unknown_execution`). So the user's queued text
+    // stays HERE, visible and editable, instead of being pushed into a queue
+    // that cannot move and becoming invisible server-side rows.
     final i = _queuedPrompts.indexWhere(_queuedPromptOwnedByActive);
     if (i < 0) return;
     if (_client.state != GwConnectionState.open) return;

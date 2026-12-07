@@ -156,6 +156,30 @@
     "profile"
    ]
   },
+  "prompt.cancel": {
+   "canonical": [
+    "admission_id",
+    "session_id"
+   ],
+   "canonical_required": [
+    "admission_id",
+    "session_id"
+   ],
+   "legacy": null
+  },
+  "prompt.resolve_unknown": {
+   "canonical": [
+    "admission_id",
+    "execution_generation",
+    "session_id"
+   ],
+   "canonical_required": [
+    "admission_id",
+    "execution_generation",
+    "session_id"
+   ],
+   "legacy": null
+  },
   "prompt.submit": {
    "canonical": [
     "api_text",

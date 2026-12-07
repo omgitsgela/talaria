@@ -153,6 +153,108 @@ class GatewayNotice {
   final String detail;
 }
 
+/// A turn the gateway has admitted and not finished: a row of the canonical
+/// snapshot's `pending` list (`CanonicalPendingAdmission`,
+/// `tui_gateway/contracts/canonical_sessions.py`) and of every `session.info`
+/// frame that list is published on (`session_authority.py::_publish_pending`).
+///
+/// This app read none of it until round 71, and the cost was the one state
+/// where ignoring it is expensive. When the gateway restarts mid-turn, boot
+/// marks the turn its dead owner had claimed as `unknown` and never replays it
+/// (`_admission_store.py::recover_session_inputs`), and the drain refuses the
+/// WHOLE FIFO behind it until a human acknowledges it
+/// (`session_authority.py`, `if any(row['status'] == 'unknown' ...): raise
+/// AuthorityRefusal('unknown_execution')`). A viewer that never looked at
+/// `pending` shows a working conversation that can never produce a reply, offers
+/// a Stop button that is a no-op on a row that is not running, and has no way to
+/// reach the verb that un-pauses it — while Hermes Desktop's Discard does.
+class ServerPendingAdmission {
+  ServerPendingAdmission({
+    required this.admissionId,
+    required this.status,
+    this.text = '',
+    this.inputId = '',
+    this.sequence = 0,
+    this.outcome = '',
+    this.authorityEpoch,
+    this.executionGeneration,
+    this.steering = false,
+  });
+
+  static const statusQueued = 'queued';
+  static const statusStarted = 'started';
+  static const statusUnknown = 'unknown';
+  static const statusTerminal = 'terminal';
+
+  /// What the retire verbs answer with (`AdmissionStatus`,
+  /// `tui_gateway/contracts/canonical.py`).
+  final String admissionId;
+
+  /// `queued` | `started` | `unknown` | `terminal`.
+  final String status;
+
+  /// The user's own text, as the gateway stored it. Desktop shows it on the
+  /// bubble this row becomes.
+  final String text;
+  final String inputId;
+  final int sequence;
+  final String outcome;
+
+  /// The epoch of the owner that held the turn — NOT the snapshot's epoch.
+  ///
+  /// `recover_session_inputs` deliberately leaves the dead owner's value in
+  /// place, so a snapshot with `authority_epoch: 3` legitimately carries a lost
+  /// row stamped `2`. Comparing this to the snapshot epoch hides exactly the row
+  /// that needs discarding.
+  final int? authorityEpoch;
+
+  /// The fence `prompt.resolve_unknown` must present: the ADMISSION's generation
+  /// (stamped at claim, `_admission_store.py`), which is a different field from
+  /// the snapshot's `execution_generation` even when the two coincide today.
+  final int? executionGeneration;
+
+  /// A queued correction of the running turn rather than a new turn.
+  final bool steering;
+
+  /// A turn lost across an owner restart: `unknown` is precisely that, per
+  /// `prompt.resolve_unknown`'s own docstring ("a turn lost across an owner
+  /// restart ... Never requeues the lost input").
+  bool get lost => status == statusUnknown;
+  bool get queued => status == statusQueued;
+  bool get started => status == statusStarted;
+
+  static ServerPendingAdmission? parse(Object? raw) {
+    if (raw is! Map) return null;
+    final id = raw['admission_id'];
+    if (id is! String || id.isEmpty) return null;
+    final gen = raw['execution_generation'];
+    final epoch = raw['authority_epoch'];
+    final seq = raw['sequence'];
+    return ServerPendingAdmission(
+      admissionId: id,
+      status: (raw['status'] ?? '').toString(),
+      text: (raw['text'] ?? '').toString(),
+      inputId: (raw['input_id'] ?? '').toString(),
+      sequence: seq is num ? seq.toInt() : 0,
+      outcome: (raw['outcome'] ?? '').toString(),
+      authorityEpoch: epoch is num ? epoch.toInt() : null,
+      executionGeneration: gen is num ? gen.toInt() : null,
+      steering: raw['steering'] == true,
+    );
+  }
+
+  /// Rows of a `pending` value. A value that is not a list yields an empty
+  /// list: callers must distinguish "no such key" from "an empty list" BEFORE
+  /// calling this, because only the latter is evidence that nothing is blocked.
+  static List<ServerPendingAdmission> parseList(Object? raw) {
+    if (raw is! List) return const [];
+    return [
+      for (final row in raw)
+        if (parse(row) != null) parse(row)!,
+    ];
+  }
+}
+
 /// A billing scope step-up waiting on a human (`billing.step_up.verification`).
 /// Nothing else on a phone can unblock the parked flow, so the URL and code have
 /// to be readable somewhere.

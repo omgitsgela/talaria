@@ -1,3 +1,69 @@
+## 1.6.1
+
+### build 78
+A gateway restart in the middle of a turn paused the conversation, and the phone
+had no way to un-pause it.
+
+- **What the host actually does.** When the gateway restarts while a turn is in
+  flight, boot marks that turn `unknown` and never replays it
+  (`persistence/sqlite/authority/_admission_store.py::recover_session_inputs`),
+  and the drain then refuses the WHOLE queue behind it until a human
+  acknowledges it (`gateway/session_authority.py`: `if any(row['status'] ==
+  'unknown' for row in pending): raise AuthorityRefusal('unknown_execution')`).
+  A new message is still admitted — the unknown check lives in the drain's
+  claim, not in submit — so `prompt.submit` answers `status: 'queued'`, this app
+  set its working flag, and the conversation sat there looking busy forever.
+  Hermes Desktop has a Discard button for exactly this
+  (`ui-tui/src/hooks/useQueue.ts::cancelServerRow`); the phone read none of it.
+- **The app now reads `pending`.** The canonical snapshot carries it on both
+  `session.resume` and `session.create`
+  (`tui_gateway/contracts/canonical_sessions.py::CanonicalSnapshot`), and the
+  authority republishes it on every `session.info` frame
+  (`session_authority.py::_publish_pending`). A key that is ABSENT teaches
+  nothing and must never clear a known blockage; an empty list is evidence and
+  does. Two field traps are encoded in tests: a lost row legitimately carries the
+  DEAD owner's `authority_epoch` (the recovery sweep leaves it), so filtering rows
+  by epoch equality hides exactly the row that needs discarding; and
+  `prompt.resolve_unknown` fences on the ADMISSION's `execution_generation`, not
+  the snapshot's.
+- **A card where the wall is.** "This conversation is paused", what was lost, how
+  many of the user's own messages are waiting behind it, and a Discard button —
+  mounted in the composer column, so an empty or still-loading transcript cannot
+  hide the escape control. It is never automatic: the gateway's own docstring
+  makes acknowledging a lost turn an operator decision, and the ACP adapter posts
+  a notice telling the human to `/discard` rather than doing it
+  (`tests/acp_adapter/test_acp_reattach_unknown_notice.py`). Success pulls the
+  transcript, because resolving writes a durable boundary row saying the turn was
+  lost and can be sent again (`_admission_owner.py`).
+- **Refusals are triaged, not relayed.** `stale_generation` re-reads the fence and
+  retries exactly once, mirroring `interrupt()`; `not_found` clears the card;
+  `-32601` keeps the card and names where the control lives instead; a row that
+  went lost between the read and the tap is re-triaged to the resolve verb rather
+  than showing the user the word `unknown_execution`.
+- **The working indicator stops claiming a turn that cannot run.**
+  `session_active_list.py::_status` has no word for a paused FIFO: with a lost
+  turn at the head and anything queued behind it it reports `starting`, which this
+  app projected into a working pill and a spinner. The host's admission list now
+  outranks that projection, the conversation resolves to `stalled`, and the drawer
+  dot draws an open amber ring labelled "Paused: a turn was lost" instead of a
+  spinner. A live `started` turn still outranks the pause, and a working flag
+  backed by `active_list` saying `working` is never hidden by an admission list
+  that has not caught up.
+- **Queued text stays on the phone** while the conversation is blocked, instead of
+  being pushed into a FIFO that cannot move, and a send that IS admitted says so
+  honestly rather than promising it will run when the current turn finishes. The
+  keep-alive notification's "a turn is running" claim is re-targeted when the
+  host's answer says the message is only queued.
+- **Correction to the 1.6.0 notes.** That release claimed a child that failed
+  while the app was away would now appear, from the `delegations` rows of the
+  `subagent.list` reply. On a canonical gateway that does not happen: the
+  authority's projection returns `'delegations': []` unconditionally
+  (`gateway/session_ancillary.py:268`), and only the older `tui_gateway` handler
+  populates it (`tui_gateway/methods_subagents.py:63`). The app-side code is
+  harmless and correct for the legacy half, and the live-child roster half — the
+  part the report was about — does work. Closing that gap needs a gateway change,
+  which is not this app's to make unasked.
+
 ## 1.6.0
 
 ### build 77
