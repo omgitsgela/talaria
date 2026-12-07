@@ -307,11 +307,19 @@ class _SubagentRow extends StatelessWidget {
             padding: const EdgeInsets.only(top: 3, right: 7),
             child: _StatusGlyph(
                 running: item.running,
-                failed: item.failed,
+                // `interrupted`, `cancelled`, `stopped` and `dismissed` are
+                // endings the host reported, and none of them is a success.
+                // Under `failed: item.failed` (failed|error|timeout only) every
+                // other terminal word fell through to the completion check, so
+                // an interrupted child wore a green tick beside its own word.
+                failed: item.unsuccessful,
                 // An open circle for both "accepted, not started" and "the host
                 // stopped listing it and never said how it ended": the glyph must
-                // not claim more than the evidence says.
-                pending: item.pending || item.endedWithoutVerdict),
+                // not claim more than the evidence says. The gateway's own word
+                // for having no verdict is the same case.
+                pending: item.pending ||
+                    item.endedWithoutVerdict ||
+                    item.status == 'unknown'),
           ),
           Expanded(
             child: Column(

@@ -1058,9 +1058,14 @@ class ChatStore extends ChangeNotifier {
     }
     if (entry.settled) {
       // A terminal status from the relay IS a report of how the child ended.
+      // That includes a `subagent.complete` arriving AFTER a roster read had
+      // already settled the row on absence: keeping the "nobody said how it
+      // ended" note under a row whose outcome has just been published
+      // contradicts the frame that carried the outcome.
       entry.outcomeKnown = true;
-    }
-    if (ev.type != 'subagent.complete') {
+      entry.endedWithoutVerdict = false;
+      entry.note = '';
+    } else if (ev.type != 'subagent.complete') {
       // A live frame outranks the roster answer that stopped listing this child:
       // the frame arrived after that read, so the child is in flight again.
       entry.endedWithoutVerdict = false;
@@ -1071,6 +1076,11 @@ class ChatStore extends ChangeNotifier {
     entry.updatedAt = DateTime.now();
     _pruneActivity();
     _notify();
+    // A live frame is evidence in the same sense a roster row is. A child this
+    // app knows only from the relay still has to be reconciled against the
+    // host's roster, because its terminal frame is exactly the frame that can
+    // go to whichever transport was attached at that moment and never here.
+    _syncSubagentPolling();
   }
 
   /// A side agent finished, or an agent-owned process spoke / closed.
@@ -1203,7 +1213,15 @@ class ChatStore extends ChangeNotifier {
 
   void _pruneActivity() {
     if (_subagents.length > _maxTrackedActivity) {
-      final done = _subagents.values.where((s) => s.settled).toList()
+      // Anything that is not live work is prunable — not only a row carrying a
+      // terminal word. A child the roster stopped listing without ever saying
+      // how it ended is over: it is neither running, settled nor pending
+      // (`models.dart`), so under the old rule it could never be removed while
+      // the genuinely finished rows were the only ones ever dropped, and the
+      // map grew per switch in exactly the scenario the roster read exists for.
+      final done = _subagents.values
+          .where((s) => !s.running && !s.pending)
+          .toList()
         ..sort((a, b) => a.updatedAt.compareTo(b.updatedAt));
       for (final s in done) {
         if (_subagents.length <= _maxTrackedActivity) break;
@@ -1578,6 +1596,12 @@ class ChatStore extends ChangeNotifier {
   @visibleForTesting
   Duration subagentPollInterval = const Duration(seconds: 5);
 
+  /// Test seam: is a roster re-read currently scheduled? The absence of RPCs
+  /// during an outage proves nothing on its own (the read early-returns on
+  /// connection state), so the timer itself has to be observable.
+  @visibleForTesting
+  bool get subagentPollArmedForTest => _subagentPollTimer != null;
+
   /// Diagnostics: what the host's own roster last said, in the host's terms.
   /// Reports the READ count, not only the row count: a panel with rows cannot
   /// distinguish "the host has none" from "this app never asked".
@@ -1597,6 +1621,24 @@ class ChatStore extends ChangeNotifier {
     return '${_subagentHostRunning ?? 0} running of $_subagentHostTotal '
         'listed after $reads$more$failed';
   }
+
+  /// Rows that are actual live work: in flight, or accepted and not started.
+  /// Settings used to print the raw row count under the words "live work on
+  /// screen", which claimed live work for a panel full of finished rows.
+  int get liveSubagentCount =>
+      _subagents.values.where((s) => s.running || s.pending).length;
+
+  /// Same evidence rule for the side-agent/process rows.
+  int get liveBackgroundCount =>
+      _background.values.where((b) => b.running).length;
+
+  /// The Settings "live work on screen" line, as content the store can be
+  /// tested on: live-of-total for each kind, so a remembered row is never
+  /// mistaken for work happening now.
+  String get liveWorkDiagnostics =>
+      '$todosSettled/${todos.length} tasks, '
+      '$liveSubagentCount of ${_subagents.length} delegated live, '
+      '$liveBackgroundCount of ${_background.length} side live';
 
   /// Ask the host which children this conversation owns.
   ///
@@ -1855,32 +1897,57 @@ class ChatStore extends ChangeNotifier {
   // serves it (`http_service.dart::mediaBytes` -> `GET /api/media`); it simply
   // was never asked.
   //
-  // So hydration asks. Per connection, a path is asked about once; the bytes are
-  // path-keyed, so a later switch back finds them without a second read.
+  // So hydration asks. A path is re-asked when this app cannot show it and the
+  // host has not actually refused it: the asked-once rule that stops a download
+  // loop must not turn a cache eviction or a dead socket into a photo the user
+  // can never see again.
 
   /// Reads issued by one hydration pass. A long transcript of photos must not
   /// turn opening a conversation into a download.
   static const int _maxImageFetchesPerPass = 12;
 
-  final Set<String> _imageTried = <String>{};
+  /// Paths this connection has a definitive answer for: the host says it does
+  /// not have the file, will not serve it, or answered with something that is
+  /// not an image. Re-asking those spends the phone's data for the same reply.
+  final Set<String> _imageRefused = <String>{};
   int _imageAsked = 0;
   int _imageShown = 0;
-  int _imageUnavailable = 0;
+
+  /// Failure kinds, kept apart because they are different sentences. The host
+  /// not having the file, the host refusing it, a payload that is not usable
+  /// image data, and a read that never reached the host are not one bucket.
+  int _imageHostMissing = 0;
+  int _imageRefusedByHost = 0;
+  int _imageUnusable = 0;
+  int _imageUnread = 0;
   int _imageTooLarge = 0;
+
+  /// Refs the loaded rows name that no pass has asked for yet, so "12 shown of
+  /// 12 asked" cannot hide the rest of a long transcript.
+  int _imageDeferred = 0;
   Future<void>? _imageRefreshInFlight;
   bool _imageTrailingPass = false;
 
   /// Diagnostics, in the same spirit as the process and roster lines: a panel
   /// that shows a photo cannot distinguish "the host has nothing" from "this app
   /// never asked", so the read counts are reported, not only the result.
+  /// Settings labels this line, so the string must not repeat the label.
   String get imagesDiagnostics {
-    if (_imageAsked == 0) return 'no photo refs asked';
-    final parts = <String>['$_imageShown shown of $_imageAsked asked'];
-    if (_imageUnavailable > 0) {
-      parts.add('$_imageUnavailable unavailable on the host');
+    if (_imageAsked == 0) {
+      return _imageDeferred > 0
+          ? '$_imageDeferred photo refs on screen, none asked yet'
+          : 'no photo refs asked';
     }
-    if (_imageTooLarge > 0) parts.add('$_imageTooLarge too large to keep');
-    return 'photos: ${parts.join(', ')}';
+    final parts = <String>['$_imageShown shown of $_imageAsked asked'];
+    if (_imageHostMissing > 0) parts.add('$_imageHostMissing not on the host');
+    if (_imageRefusedByHost > 0) {
+      parts.add('$_imageRefusedByHost refused by the host');
+    }
+    if (_imageUnread > 0) parts.add('$_imageUnread could not be read');
+    if (_imageUnusable > 0) parts.add('$_imageUnusable not usable image data');
+    if (_imageTooLarge > 0) parts.add('$_imageTooLarge too large to keep here');
+    if (_imageDeferred > 0) parts.add('$_imageDeferred not asked yet');
+    return parts.join(', ');
   }
 
   /// True when the bubble can source this itself: an inline data URL or a real
@@ -1924,28 +1991,35 @@ class ChatStore extends ChangeNotifier {
   }
 
   Future<void> _doRefreshTranscriptImages(String sid) async {
-    final sources = <String>[];
+    final eligible = <String>[];
     final queued = <String>{};
-    for (final m in _messages) {
+    // Newest first. The transcript is reversed, so the refs at the END of
+    // `_messages` are the ones on the user's screen; walking oldest-first spent
+    // the cap on photos above the fold and left the visible ones blank.
+    for (final m in _messages.reversed) {
       for (final ref in m.attachments) {
         if (!ref.startsWith('@image:')) continue;
         final src = ChatMessage.unwrapAttachmentRef(ref);
         if (src.isEmpty || _imageIsSelfSourced(src)) continue;
-        if (_imageTried.contains(src) || !queued.add(src)) continue;
+        if (_imageRefused.contains(src)) continue;
+        // Bytes already here: nothing to ask. Bytes NOT here that this app once
+        // fetched mean the cache pushed them out, and a bounded cache plus a
+        // capped pass makes that normal. Re-ask rather than leave the row
+        // reading "Image unavailable" for the rest of the session.
         if (AttachmentCache.bytesFor(src) != null) continue;
-        if (sources.length >= _maxImageFetchesPerPass) break;
-        sources.add(src);
+        if (!queued.add(src)) continue;
+        eligible.add(src);
       }
-      if (sources.length >= _maxImageFetchesPerPass) break;
     }
+    final sources = eligible.take(_maxImageFetchesPerPass).toList();
+    _imageDeferred = eligible.length - sources.length;
     if (sources.isEmpty) return;
     var changed = false;
     for (final src in sources) {
       if (_disposed) return;
-      // The user moved on: stop spending, and let the new conversation's own
-      // hydration ask for ITS photos. Paths already asked stay asked.
+      // The user moved on: stop spending. The incoming conversation's own
+      // hydration asks for ITS photos.
       if (sid != _activeSessionId) return;
-      _imageTried.add(src);
       _imageAsked++;
       final res = await _http.mediaBytes(src);
       if (_disposed) return;
@@ -1953,15 +2027,17 @@ class ChatStore extends ChangeNotifier {
         final bytes = res.bytes!;
         if (bytes.length > AttachmentCache.maxEntryBytes) {
           // The cache will not hold this one, and pretending otherwise would
-          // promise a photo this device cannot draw.
+          // promise a photo this device cannot draw. Asking again changes
+          // nothing, so it joins the answered set.
           _imageTooLarge++;
+          _imageRefused.add(src);
         } else {
           AttachmentCache.put(src, bytes);
           _imageShown++;
           changed = true;
         }
       } else {
-        _imageUnavailable++;
+        _noteImageFailure(src, res);
       }
     }
     // Bytes are path-keyed, so a late answer is still true for the conversation
@@ -1969,16 +2045,70 @@ class ChatStore extends ChangeNotifier {
     if (changed && !_disposed && sid == _activeSessionId) _notify();
   }
 
+  /// Bucket a failed photo read by the answer the host actually gave.
+  ///
+  /// `MediaBytes` carries `status` and `detail` precisely so these stay apart:
+  /// folding every failure into one number and calling it "unavailable on the
+  /// host" reports the host's verdict for failures the host never made, which
+  /// is the inversion this class exists to prevent.
+  void _noteImageFailure(String src, MediaBytes res) {
+    final status = res.status;
+    if (status == null) {
+      // No HTTP answer at all: a dead socket, a hung dial, a name that would
+      // not resolve. That is this app's read failing, not the host saying the
+      // file is gone, so it stays askable.
+      _imageUnread++;
+      return;
+    }
+    if (status == 404) {
+      _imageHostMissing++;
+      _imageRefused.add(src);
+      return;
+    }
+    if (status == 413 || status == 415 || status == 401 || status == 403) {
+      // The host has it and will not serve it, or will not serve it to this
+      // caller: definitive for this connection, and re-asked only when a new
+      // connection starts.
+      _imageRefusedByHost++;
+      _imageRefused.add(src);
+      return;
+    }
+    if (status == 200) {
+      // The host answered and the payload was not usable image data.
+      _imageUnusable++;
+      _imageRefused.add(src);
+      return;
+    }
+    // 5xx and anything else unexpected: the host had a problem, not the file.
+    _imageUnread++;
+  }
+
   /// A new connection may face a different host (or files that appeared since),
-  /// so the asked-once rule restarts at the connection boundary.
+  /// so the answered-once rule restarts at the connection boundary. This runs on
+  /// connect, on reauth, and on a recovered socket: a photo whose read failed
+  /// while the line was down is not a photo the host lost.
   void _resetImageHydration() {
-    _imageTried.clear();
+    final host = config.url;
+    if (_lastMediaHost != null && _lastMediaHost != host) {
+      // The byte cache is process-global and keyed by the host's own path, so a
+      // different gateway can collide with the previous one's bytes under the
+      // same `/…/.hermes/images/…` name. Drop them on a real host change.
+      AttachmentCache.clear();
+    }
+    _lastMediaHost = host;
+    _imageRefused.clear();
     _imageAsked = 0;
     _imageShown = 0;
-    _imageUnavailable = 0;
+    _imageHostMissing = 0;
+    _imageRefusedByHost = 0;
+    _imageUnusable = 0;
+    _imageUnread = 0;
     _imageTooLarge = 0;
+    _imageDeferred = 0;
     _imageTrailingPass = false;
   }
+
+  String? _lastMediaHost;
 
   /// Take the activity state that a resume/create snapshot carries.
   ///
@@ -3018,6 +3148,7 @@ class ChatStore extends ChangeNotifier {
     // did come back has to be allowed to start asking again while the evidence
     // still says work is running.
     _syncProcessPolling();
+    _syncSubagentPolling();
     if (!_disposed) notifyListeners();
   }
 
@@ -3030,6 +3161,11 @@ class ChatStore extends ChangeNotifier {
     // view could show "Connected" in the header and "Connection lost —
     // reconnecting…" at the bottom of the transcript at the same time.
     _statusLine = '';
+    // The answered-once rule for transcript photos restarts here, exactly as it
+    // does at connect(): a photo whose read failed while the line was down is
+    // not a photo the host lost, and without this that failure stayed burned
+    // for the rest of the connection.
+    _resetImageHydration();
     // A dropped socket DETACHED every subscription it held. The replay read is
     // a cursor catch-up, not an attach, so without this resume the recovered
     // socket has no live events for the conversation on screen: no deltas, no
@@ -3485,6 +3621,16 @@ class ChatStore extends ChangeNotifier {
           // A background watcher announces nothing when it begins, so a live
           // turn is worth a slow re-ask even before any process row exists.
           _syncProcessPolling();
+          // Same discovery rule for the child roster, with one extra condition:
+          // if this conversation's opening read never landed, there is nothing
+          // on screen AND nothing scheduled to find the children (the poll is
+          // cancelled when no row is running and no answer was ever had). One
+          // re-ask per turn boundary, coalesced by the read itself.
+          if (_subagentHostTotal == null &&
+              _subagents.isEmpty &&
+              !_subagentListUnsupported) {
+            unawaited(refreshSessionSubagents());
+          }
         }
         break;
       case 'message.delta':
@@ -5575,8 +5721,13 @@ class ChatStore extends ChangeNotifier {
     // the next one's.
     _subagentListUnsupported = false;
     _subagentListFailures = 0;
-    _subagentReadSeq = 0;
-    _subagentAppliedSeq = 0;
+    // Deliberately NOT reset. `_subagentReadSeq`/`_subagentAppliedSeq` are
+    // ordering tokens, not tallies: a read issued before this boundary can
+    // still be in flight and keeps its token, so zeroing the pair lets that
+    // stale answer apply last and raise the applied watermark above every
+    // genuine read that follows. The roster then silently stops updating for
+    // the rest of the conversation while diagnostics keep counting reads. Same
+    // reason the process panel never resets its own pair.
   }
 
   /// Submit a message. Returns true when it reached the gateway (including

@@ -219,9 +219,7 @@ class _DiagnosticsCardState extends State<_DiagnosticsCard> {
                 '${widget.store.reasoningCharsLastTurn} chars',
         'reasoning flag on the running session':
             widget.store.reasoningFlagConfirmed ? 'confirmed' : 'NOT confirmed',
-        'live work on screen': '${widget.store.todosSettled}/${widget.store.todos.length} tasks, '
-            '${widget.store.subagents.length} delegated, '
-            '${widget.store.backgroundTasks.length} side',
+        'live work on screen': widget.store.liveWorkDiagnostics,
         // Whether the panel's background-process rows came from the host's own
         // `process.list` answer or only from live events. A phone that missed
         // the events shows this, which is what separates "the host has nothing"

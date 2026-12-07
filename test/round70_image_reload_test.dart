@@ -264,9 +264,10 @@ void main() {
       expect(AttachmentCache.bytesFor(_imgA), isNull);
       expect(store.messages.where((m) => m.text.contains('a photo')), isNotEmpty,
           reason: 'a failed image read must never drop the row it belongs to');
-      expect(store.imagesDiagnostics, contains('unavailable'),
+      expect(store.imagesDiagnostics, contains('not on the host'),
           reason: 'Settings has to be able to tell "the host has it not" from '
-              '"this app never asked"');
+              '"this app never asked", and only for a read the host actually '
+              'answered 404 to');
     });
 
     test('non-image refs and fetchable URLs are not sent to /api/media',

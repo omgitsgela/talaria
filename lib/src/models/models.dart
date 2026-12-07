@@ -1133,6 +1133,23 @@ class SubagentActivity {
   /// A branch that reached a terminal status.
   bool get settled => terminalStatuses.contains(status);
 
+  /// Words that mean the branch finished SUCCESSFULLY. Kept separate from
+  /// `terminalStatuses` on purpose: `interrupted`, `cancelled`, `dismissed` and
+  /// `stopped` are endings, and a completion check under any of them claims an
+  /// outcome the host did not report.
+  static const Set<String> successStatuses = {
+    'completed',
+    'complete',
+    'ok',
+    'done',
+  };
+
+  bool get success => successStatuses.contains(status);
+
+  /// Ended, reported, and not a success. `unknown` is excluded: it is the
+  /// gateway's word for having no verdict, which is the open-circle case.
+  bool get unsuccessful => settled && !success && status != 'unknown';
+
   /// Accepted but not yet started.
   bool get pending => preStartStatuses.contains(status);
 

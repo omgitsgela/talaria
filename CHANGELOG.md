@@ -1,3 +1,66 @@
+## 1.6.2
+
+### build 79
+The review findings from the 1.6.0 hydration round, fixed. Eleven defects in that
+round's own code; each one is now proved by reverting it and watching exactly its
+own tests fail.
+
+- **A delegated child whose outcome arrives late gets its outcome.** A roster
+  read that stopped listing a child settled it as "how it ended was not
+  reported". If a `subagent.complete` frame arrived afterwards, the row's status
+  moved and the note did not: a child whose terminal outcome HAD been reported
+  kept saying it hadn't for the rest of the session (`chat_store.dart`,
+  `_applySubagentEvent`).
+- **An interrupted child no longer wears a completion check.** `interrupted`,
+  `cancelled`, `stopped` and `dismissed` are in `terminalStatuses`, `failed`
+  covers only `failed|error|timeout`, and the row passed `failed: item.failed` —
+  so every other terminal word fell through to the tick, printing a green check
+  beside the word "interrupted". There is now a `success` predicate and the glyph
+  follows it (`models.dart`, `activity_panel.dart`).
+- **A child known only from live frames gets reconciled against the host.**
+  `_applySubagentEvent` never called `_syncSubagentPolling()`, so the watch that
+  exists to catch a terminal frame this client will never receive was never armed
+  for exactly the children that need it.
+- **The roster watch belongs to an open socket.** `_onState` re-armed only the
+  process poll, so the child-roster timer kept firing at a transport that could
+  not answer.
+- **A slow roster answer can no longer silence the roster.** The read ordering
+  tokens were zeroed at the connection/session boundary while a read could still
+  be in flight; that answer kept its higher token, applied last, and raised the
+  watermark above every genuine read that followed, so the panel stopped
+  updating while diagnostics kept counting reads.
+- **A failed opening roster read is retried.** Nothing re-asked when the first
+  read never answered and nothing was running, so one transient failure left an
+  empty Delegated panel for the whole turn. A turn boundary is now a discovery
+  point, as it already was for processes.
+- **Rows nobody reported an outcome for are prunable.** `_pruneActivity` removed
+  only rows in a terminal word; an absence-settled row is neither running,
+  settled nor pending, so it could never be removed while the genuinely finished
+  rows were the only ones ever aged out — in exactly the away-then-back scenario
+  the roster read exists for.
+- **Photos: the ones you can see load first.** The transcript is reversed and the
+  hydration pass walked it oldest-first, so past twelve photos the ones on
+  screen were the ones left as "Image unavailable".
+- **Photos: a lost read is not a lost photo.** The bounded byte cache can push
+  out a picture an earlier pass fetched; the asked-once rule then refused to ask
+  again for the life of the connection. A path is now re-asked when its bytes are
+  gone and the host never actually refused it, and hydration restarts at a
+  recovered connection, as it already did at connect. A 404 stays a 404.
+- **Photos: the diagnostics line names the verdict.** `GET /api/media` answers
+  404 / 413 / 415 / 401-403 distinctly and `MediaBytes` keeps `status` for that
+  reason, but every failure was folded into one number printed as "unavailable on
+  the host" — reporting the host's verdict for failures the host never gave. It
+  now says "not on the host", "refused by the host", "could not be read", or "not
+  usable image data", counts photos no pass has asked for yet, and no longer
+  prints "photos:" twice.
+- **Settings counts live work as live work**, not as every row the app
+  remembers, and the picture cache is dropped when the gateway host changes,
+  since it is keyed by that host's own paths.
+
+840 tests (15 new), analyzer at the 24-info baseline with no warnings, both
+contract guards clean (no new verbs). One 1.6.0 test expectation was updated: it
+asserted the "unavailable on the host" wording this round replaces.
+
 ## 1.6.1
 
 ### build 78
