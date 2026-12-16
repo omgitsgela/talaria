@@ -8,13 +8,16 @@ import 'package:flutter_secure_storage_platform_interface/flutter_secure_storage
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:talaria/src/app_scope.dart';
 import 'package:talaria/src/gateway/client.dart';
 import 'package:talaria/src/gateway/config.dart';
 import 'package:talaria/src/gateway/http_service.dart';
 import 'package:talaria/src/gateway/native_oauth.dart';
 import 'package:talaria/src/gateway/oauth_flow.dart';
 import 'package:talaria/src/screens/connection_screen.dart';
+import 'package:talaria/src/screens/home_screen.dart';
 import 'package:talaria/src/store/app_model.dart';
+import 'package:talaria/src/store/chat_store.dart';
 
 /// Round 73 widget half: the sign-in-after-network-change cascade as it shows
 /// on the connection screen and the home connection sheet.
@@ -141,6 +144,91 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     model.dispose();
   });
+
+  // T6 (fix 6): the Home sheet's "Sign in again" must not fire-and-forget. When
+  // the fresh credential's follow-up dial fails at transport, the user must see
+  // the failure (a SnackBar carrying the store's wording), not silence. RED
+  // before fix: unawaited(app.reauthSignIn()) swallowed the false result.
+  testWidgets('a failed home reauth surfaces the failure instead of silence',
+      (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(const MethodChannel('talaria/foreground'),
+            (call) async => null);
+    addTearDown(() => TestDefaultBinaryMessengerBinding.instance
+        .defaultBinaryMessenger
+        .setMockMethodCallHandler(const MethodChannel('talaria/foreground'), null));
+    FlutterSecureStoragePlatform.instance = TestFlutterSecureStoragePlatform({});
+    AppModel.clientFactoryForTest = (cfg) => _ReauthTransportClient(cfg);
+    final model = AppModel(
+        saved: GatewayConfig(url: base, oauthToken: 'dead'),
+        oauthRunner: _FakeRunner(),
+        openBrowser: (_) async {});
+    final store = model.store!;
+    await tester.pumpWidget(AppScope(
+        model: model,
+        child: MaterialApp(home: HomeScreen(storeOverride: store))));
+    await tester.pump(const Duration(milliseconds: 60));
+    await tester.pump(const Duration(milliseconds: 60));
+    // Open the connection sheet from the offline pill.
+    await tester.tap(find.text('offline'));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('home_sign_in_again')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('home_sign_in_again')));
+    // Let the sheet pop, the (instant) sign-in resolve, and the follow-up dial
+    // fail; the SnackBar then animates in.
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.byType(SnackBar), findsOneWidget,
+        reason: 'a failed reauth must reach the user, not vanish');
+    expect(find.textContaining('network unreachable'), findsOneWidget,
+        reason: 'the SnackBar must carry the store failure wording');
+    await tester.pumpWidget(const SizedBox.shrink());
+    model.dispose();
+  });
+
+  // T6b (fix 6): tapping "Sign in again" while a flow is already active must
+  // refuse a second concurrent flow with a visible message, not stack browsers.
+  // RED before fix: no guard, so a second flow started silently.
+  testWidgets('a second sign-in tap while a flow is active is refused',
+      (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(const MethodChannel('talaria/foreground'),
+            (call) async => null);
+    addTearDown(() => TestDefaultBinaryMessengerBinding.instance
+        .defaultBinaryMessenger
+        .setMockMethodCallHandler(const MethodChannel('talaria/foreground'), null));
+    FlutterSecureStoragePlatform.instance = TestFlutterSecureStoragePlatform({});
+    AppModel.clientFactoryForTest = (cfg) => _ReauthTransportClient(cfg);
+    final runner = _ActiveRunner();
+    final model = AppModel(
+        saved: GatewayConfig(url: base, oauthToken: 'dead'),
+        oauthRunner: runner,
+        openBrowser: (_) async {});
+    final store = model.store!;
+    await tester.pumpWidget(AppScope(
+        model: model,
+        child: MaterialApp(home: HomeScreen(storeOverride: store))));
+    await tester.pump(const Duration(milliseconds: 60));
+    await tester.pump(const Duration(milliseconds: 60));
+    await tester.tap(find.text('offline'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('home_sign_in_again')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('Sign-in already in progress'), findsOneWidget,
+        reason: 'an active flow must block a second concurrent sign-in');
+    expect(runner.calls, 0,
+        reason: 'the guard must not start a second resolveToken flow');
+    await tester.pumpWidget(const SizedBox.shrink());
+    model.dispose();
+  });
 }
 
 /// A dial seam that returns a caller-controlled future, so a test can hold the
@@ -193,4 +281,56 @@ class _PlainFailClient extends GatewayClient {
   Stream<GatewayEvent> get events => const Stream.empty();
   @override
   Stream<ServerRequest> get serverRequests => const Stream.empty();
+}
+
+/// Rejects the initial dial like the auth gate (so the Home sheet offers Sign
+/// in again), but the reauth re-dial fails at TRANSPORT, exercising the silent
+/// failure path fix 6 must surface.
+class _ReauthTransportClient extends GatewayClient {
+  _ReauthTransportClient(super.config);
+
+  @override
+  Future<void> connect({bool isReconnect = false}) async {
+    if (isReconnect) {
+      throw GatewayError('WebSocket connection failed: network unreachable');
+    }
+    throw GatewayAuthError('Gateway rejected the stored sign-in (HTTP 401)',
+        sessionExpired: true, reason: 'gateway restarted');
+  }
+
+  @override
+  Stream<GwConnectionState> get stateChanges => const Stream.empty();
+  @override
+  Stream<GatewayEvent> get events => const Stream.empty();
+  @override
+  Stream<ServerRequest> get serverRequests => const Stream.empty();
+  @override
+  Future<Map<String, dynamic>> request(String method,
+      [Map<String, dynamic> params = const {}, int timeoutMs = 120000]) async {
+    throw GatewayError('gateway not connected');
+  }
+  @override
+  void close() {}
+}
+
+/// A runner that reports an already-active sign-in flow, so the Home guard can
+/// be exercised without binding a real loopback socket in the widget sandbox.
+class _ActiveRunner extends OAuthFlowRunner {
+  _ActiveRunner() : super(store: OAuthTokenStore());
+  int calls = 0;
+
+  @override
+  bool get isSigningIn => true;
+
+  @override
+  Future<NativeTokenSet> resolveToken(
+    GatewayConfig config, {
+    required Future<void> Function(Uri url) openBrowser,
+    FutureOr<String> Function(String status)? onStatus,
+    bool forceInteractive = false,
+  }) async {
+    calls++;
+    return NativeTokenSet(
+        accessToken: 'at-fake', refreshToken: '', expiresAt: 9999999999);
+  }
 }

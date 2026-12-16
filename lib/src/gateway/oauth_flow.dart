@@ -271,6 +271,11 @@ class OAuthFlowRunner {
   static const _cancelledMessage =
       'Sign-in cancelled. Tap Sign in to try again.';
 
+  /// True while an interactive sign-in is in flight (the loopback listener or
+  /// its cancel token is live). The Home sheet uses this to refuse a second
+  /// concurrent flow instead of stacking browsers.
+  bool get isSigningIn => _activeServer != null || _activeCancel != null;
+
   /// Tear down an in-flight [signIn]: the waiter fails with "Sign-in
   /// cancelled" and the loopback listener closes, so the user regains the
   /// buttons immediately instead of staring at "Opening browser…" for two

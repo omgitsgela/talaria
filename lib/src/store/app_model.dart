@@ -132,6 +132,10 @@ class AppModel extends ChangeNotifier {
   /// leaving them disabled for the full callback timeout.
   Future<void> cancelSignIn() => _oauthRunner.cancelActiveSignIn();
 
+  /// True while a browser sign-in is in flight (delegates to the runner's
+  /// active-flow signal), so callers can refuse a second concurrent flow.
+  bool get isSigningIn => _oauthRunner.isSigningIn;
+
   /// Sign out of the Hermes native session for [c] (clears stored tokens).
   Future<void> signOutOAuth(GatewayConfig c) => _oauthRunner.signOut(c);
 
