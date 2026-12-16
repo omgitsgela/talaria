@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -91,6 +92,20 @@ class ActivityGateway extends GatewayClient {
   /// a test can interleave switches and events against.
   final List<Completer<void>> processListHolds = <Completer<void>>[];
   int processListHoldUsed = 0;
+
+  /// What `slash.exec {command: 'goal status'}` answers. Null = empty output
+  /// (no goal line), which the store reads as "unchanged". A goal line sets the
+  /// bar; the legacy text path stays the fallback for older gateways.
+  String? goalStatusOutput;
+
+  /// Per-live-sid goal-status answers that win over [goalStatusOutput], so a
+  /// test can tell whether a read asked about the conversation on screen.
+  Map<String, String> goalStatusBySid = const {};
+
+  /// Held `slash.exec goal status` replies, consumed in call order: real
+  /// in-flight goal reads a test can interleave switches and events against.
+  final List<Completer<void>> goalStatusHolds = <Completer<void>>[];
+  int goalStatusHoldUsed = 0;
 
   GwConnectionState _state = GwConnectionState.open;
 
@@ -198,6 +213,16 @@ class ActivityGateway extends GatewayClient {
               code: -32601, method: 'process.list');
         }
         return {'processes': rows};
+      case 'slash.exec':
+        if ((params['command'] ?? '').toString() == 'goal status') {
+          if (goalStatusHoldUsed < goalStatusHolds.length) {
+            await goalStatusHolds[goalStatusHoldUsed++].future;
+          }
+          final asked = (params['session_id'] ?? '').toString();
+          final out = goalStatusBySid[asked] ?? goalStatusOutput ?? '';
+          return {'output': out};
+        }
+        return const <String, dynamic>{};
       case 'prompt.submit':
         return {'status': busySubmitStatus};
       default:
@@ -230,12 +255,14 @@ void main() {
       List<Map<String, dynamic>>? processRows,
       bool processListSparse = false,
       Duration? pollInterval,
-      Duration? discoveryInterval}) async {
+      Duration? discoveryInterval,
+      String? goalStatusOutput}) async {
     SharedPreferences.setMockInitialValues({});
     gw = ActivityGateway(reasoningEcho: reasoningEcho);
     gw.snapshotExtra = snapshotExtra;
     gw.processRows = processRows;
     gw.processListSparse = processListSparse;
+    gw.goalStatusOutput = goalStatusOutput;
     store = ChatStore(config: _cfg, client: gw);
     if (pollInterval != null) store.processPollInterval = pollInterval;
     if (discoveryInterval != null) {
@@ -1778,6 +1805,241 @@ final rows = store.backgroundTasks
       await tester.pump(const Duration(milliseconds: 550));
       final again = opacityNow();
       expect(again, isNot(closeTo(later, 0.01)));
+    });
+  });
+
+  // ── session.control.update: the goal bar follows the host ──────────────
+  // The gateway publishes EVERY goal mutation as session.control.update and
+  // serializes a cleared goal as goal:null (tui_gateway/contracts/events.py,
+  // methods_session_control.py::_safe_goal_snapshot). A goal clear writes
+  // state_meta, not the sessions table, so sessions.changed never fires for it:
+  // an idle conversation's bar must drop on this event alone.
+  group('session.control.update goal authority', () {
+    int goalReads() => gw.calls
+        .where((c) => c.$1 == 'slash.exec' && c.$2['command'] == 'goal status')
+        .length;
+
+    test('A: a cleared goal drops the bar, and a stale in-flight read cannot '
+        'revive it', () async {
+      await boot(
+          goalStatusOutput: '⊙ Goal (active, 1/20 turns): ship the build');
+      await store.refreshGoal();
+      expect(store.activeGoal?.status, 'active');
+      expect(store.activeGoal?.title, 'ship the build');
+      // Hold the NEXT goal read genuinely in flight.
+      gw.goalStatusHolds.add(Completer<void>());
+      final held = store.refreshGoal();
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      // The host clears the goal and publishes the authoritative event mid-read.
+      emitLive('session.control.update', {
+        'control': {'goal': null}
+      });
+      expect(store.activeGoal, isNull,
+          reason: 'goal:null is an authoritative clear, not a sparse payload');
+      // The held read now answers with the OLD active text.
+      gw.goalStatusHolds[0].complete();
+      await held;
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      expect(store.activeGoal, isNull,
+          reason: 'a read that began before the clear cannot resurrect the '
+              'older goal when it lands late');
+    });
+
+    test('B: a newer control event outranks an older goal read that lands late',
+        () async {
+      await boot(
+          goalStatusOutput: '⊙ Goal (active, 1/20 turns): the old plan');
+      await store.refreshGoal();
+      expect(store.activeGoal?.title, 'the old plan');
+      gw.goalStatusHolds.add(Completer<void>());
+      final held = store.refreshGoal(); // will answer with the old text
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      emitLive('session.control.update', {
+        'control': {
+          'goal': {
+            'title': 'the new plan',
+            'status': 'active',
+            'turns_used': 5,
+            'max_turns': 20,
+          }
+        }
+      });
+      expect(store.activeGoal?.title, 'the new plan');
+      expect(store.activeGoal?.detail, '5/20 turns');
+      gw.goalStatusHolds[0].complete(); // the old text lands late
+      await held;
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      expect(store.activeGoal?.title, 'the new plan',
+          reason: 'same-session ordering: the stale read cannot beat the '
+              'newer authoritative event');
+    });
+
+    test('a sparse control payload without a goal key keeps the current bar',
+        () async {
+      await boot(goalStatusOutput: '⊙ Goal (active, 1/20 turns): keep me');
+      await store.refreshGoal();
+      expect(store.activeGoal?.title, 'keep me');
+      // A loop/heartbeat-only update carries no goal information.
+      emitLive('session.control.update', {
+        'control': {'loop': null, 'revision': 'abc'}
+      });
+      expect(store.activeGoal?.title, 'keep me',
+          reason: 'an absent goal key is no information, never a clear');
+    });
+
+    test('a done goal stays visible; only an explicit clear drops it', () async {
+      await boot();
+      emitLive('session.control.update', {
+        'control': {
+          'goal': {
+            'title': 'finished',
+            'status': 'done',
+            'turns_used': 2,
+            'max_turns': 20,
+          }
+        }
+      });
+      expect(store.activeGoal?.status, 'done',
+          reason: 'round11 keeps a done goal until explicit dismiss');
+      emitLive('session.control.update', {
+        'control': {'goal': null}
+      });
+      expect(store.activeGoal, isNull);
+    });
+
+    test('F: switching conversations owes the new one its own goal read',
+        () async {
+      await boot(goalStatusOutput: '⊙ Goal (active, 1/20 turns): A goal');
+      // Hold A's goal read in flight.
+      gw.goalStatusHolds.add(Completer<void>());
+      final heldA = store.refreshGoal();
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      final before = goalReads();
+      expect(before, greaterThanOrEqualTo(1));
+      // Switch to B while A's read is still held.
+      gw.goalStatusBySid = {'live-2': '⊙ Goal (active, 1/20 turns): B goal'};
+      final opened = store.resumeSession('stored-2');
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      expect(goalReads(), greaterThan(before),
+          reason: 'B must be asked about its own goal; joining A\'s held read '
+              'answers nothing for B');
+      final lastGoalCall = gw.calls
+          .where((c) => c.$1 == 'slash.exec' && c.$2['command'] == 'goal status')
+          .last;
+      expect(lastGoalCall.$2['session_id'], 'live-2',
+          reason: 'the read for the new conversation names the new sid');
+      gw.goalStatusHolds[0].complete(); // A's late answer
+      await heldA;
+      await opened;
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      expect(store.activeGoal?.title, 'B goal',
+          reason: 'A\'s stale answer must not paint under B');
+    });
+  });
+
+  // ── process pushes and the silent registry prune ───────────────────────
+  group('process completion push and bounded reconcile', () {
+    test('C: a process completion push re-reads the host and drops a dismissed '
+        'row', () async {
+      await boot(
+          pollInterval: const Duration(seconds: 30),
+          processRows: [
+            {'session_id': 'p_push', 'command': 'the watcher', 'status': 'running'},
+          ]);
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      expect(store.backgroundTasks.map((e) => e.id), contains('proc-p_push'));
+      final before = gw.countOf('process.list');
+      // Gate the next read so the push, not a poll or a turn end, is provably
+      // what issued it. The host has already dismissed the row.
+      gw.processListHolds.add(Completer<void>());
+      gw.processRows = const <Map<String, dynamic>>[];
+      emitLive('status.update', {'kind': 'process', 'text': 'process finished'});
+      expect(gw.countOf('process.list'), greaterThan(before),
+          reason: 'the completion push triggers an authoritative process.list '
+              're-read, not just a status line');
+      gw.processListHolds[0].complete();
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      expect(store.backgroundTasks.where((e) => e.kind == 'process'), isEmpty,
+          reason: 'the host no longer lists it; removal-on-omit drops the '
+              'phantom row');
+    });
+
+    test('D: settled rows reconcile on a bounded timer, observe the prune, '
+        'then stop', () {
+      fakeAsync((async) {
+        SharedPreferences.setMockInitialValues({});
+        final fgw = ActivityGateway();
+        fgw.processRows = [
+          {
+            'session_id': 'p_settled',
+            'command': 'the build',
+            'status': 'exited',
+            'exit_code': 0,
+            'completion_reason': 'exited',
+          },
+        ];
+        final fstore = ChatStore(config: _cfg, client: fgw);
+        created.add(fstore);
+        fstore.connect();
+        async.flushMicrotasks();
+        async.elapse(const Duration(milliseconds: 20));
+        async.flushMicrotasks();
+        expect(fstore.backgroundTasks.map((e) => e.id), contains('proc-p_settled'));
+        // The fast poll is stopped (the row settled); exactly ONE bounded
+        // reconcile timer keeps the settled row honest about the host prune.
+        expect(async.periodicTimerCount, 1,
+            reason: 'one bounded reconcile timer for the settled row');
+        final atSettle = fgw.countOf('process.list');
+        // No fast idle poll: half the reconcile interval issues no read.
+        async.elapse(const Duration(seconds: 30));
+        async.flushMicrotasks();
+        expect(fgw.countOf('process.list'), atSettle,
+            reason: 'no fast idle poll; the reconcile is the only cadence');
+        // The host silently prunes the finished row after its TTL.
+        fgw.processRows = const <Map<String, dynamic>>[];
+        async.elapse(const Duration(seconds: 31)); // cross the 60s boundary
+        async.flushMicrotasks();
+        expect(fgw.countOf('process.list'), greaterThan(atSettle),
+            reason: 'the bounded reconcile re-reads the host');
+        expect(fstore.backgroundTasks.where((e) => e.kind == 'process'), isEmpty,
+            reason: 'removal-on-omit drops the pruned row');
+        expect(async.periodicTimerCount, 0,
+            reason: 'the reconcile stops once no process rows remain');
+        final atEmpty = fgw.countOf('process.list');
+        async.elapse(const Duration(seconds: 120));
+        async.flushMicrotasks();
+        expect(fgw.countOf('process.list'), atEmpty,
+            reason: 'no further asks once the panel is empty');
+        fstore.dispose();
+        async.flushMicrotasks();
+        expect(async.periodicTimerCount, 0);
+        expect(async.nonPeriodicTimerCount, 0,
+            reason: 'disposal leaves no pending timer');
+      });
+    });
+
+    test('E: a sparse or failed process answer keeps the rows (over-removal '
+        'guard)', () async {
+      await boot(
+          pollInterval: const Duration(seconds: 30),
+          processRows: [
+            {'session_id': 'p_keep', 'command': 'the watcher', 'status': 'running'},
+          ]);
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      expect(store.backgroundTasks.map((e) => e.id), contains('proc-p_keep'));
+      // A completion push arrives but the host answer is sparse (no key).
+      gw.processListSparse = true;
+      emitLive('status.update', {'kind': 'process', 'text': 'finished'});
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      expect(store.backgroundTasks.map((e) => e.id), contains('proc-p_keep'),
+          reason: 'a sparse answer is no information; it must not erase the row');
+      // A transient failure also keeps the row.
+      gw.processListSparse = false;
+      gw.processListTransientFailures = 1;
+      emitLive('status.update', {'kind': 'process', 'text': 'finished again'});
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      expect(store.backgroundTasks.map((e) => e.id), contains('proc-p_keep'),
+          reason: 'a transport blip is not evidence the work stopped');
     });
   });
 }
