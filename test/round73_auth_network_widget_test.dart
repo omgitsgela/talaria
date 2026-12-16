@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/test/test_flutter_secure_storage_platform.dart';
+// ignore: depend_on_referenced_packages
 import 'package:flutter_secure_storage_platform_interface/flutter_secure_storage_platform_interface.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -17,7 +18,6 @@ import 'package:talaria/src/gateway/oauth_flow.dart';
 import 'package:talaria/src/screens/connection_screen.dart';
 import 'package:talaria/src/screens/home_screen.dart';
 import 'package:talaria/src/store/app_model.dart';
-import 'package:talaria/src/store/chat_store.dart';
 
 /// Round 73 widget half: the sign-in-after-network-change cascade as it shows
 /// on the connection screen and the home connection sheet.
