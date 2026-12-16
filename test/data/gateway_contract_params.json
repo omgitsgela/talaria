@@ -517,6 +517,12 @@
     "session_id"
    ]
   },
+  "subagent.roster": {
+   "canonical": null,
+   "legacy": [
+    "profile"
+   ]
+  },
   "subscription.preview": {
    "canonical": null,
    "legacy": [
