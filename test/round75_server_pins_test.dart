@@ -6,6 +6,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+// ignore: depend_on_referenced_packages
+import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 import 'package:talaria/src/gateway/client.dart';
 import 'package:talaria/src/gateway/config.dart';
 import 'package:talaria/src/gateway/http_service.dart';
@@ -111,6 +113,38 @@ Future<void> choosePin(WidgetTester tester,
   await tester.pumpAndSettle();
   await tester.tap(find.text(label));
   await tester.pumpAndSettle();
+}
+
+/// Records every preference-storage access so a test can prove the roster
+/// read/delete path never opens it (an unmocked store would block forever).
+class _PrefsAccessSpy extends SharedPreferencesStorePlatform {
+  _PrefsAccessSpy() : _inner = InMemorySharedPreferencesStore.withData({});
+  final InMemorySharedPreferencesStore _inner;
+  var touched = false;
+
+  @override
+  Future<Map<String, Object>> getAll() {
+    touched = true;
+    return _inner.getAll();
+  }
+
+  @override
+  Future<bool> setValue(String valueType, String key, Object value) {
+    touched = true;
+    return _inner.setValue(valueType, key, value);
+  }
+
+  @override
+  Future<bool> remove(String key) {
+    touched = true;
+    return _inner.remove(key);
+  }
+
+  @override
+  Future<bool> clear() {
+    touched = true;
+    return _inner.clear();
+  }
 }
 
 void main() {
@@ -404,5 +438,25 @@ void main() {
     expect(store.isPinned('cold'), isFalse);
     expect(gw.callsFor('session.mutate'), isEmpty);
     expect((await SharedPreferences.getInstance()).getStringList(localKey), []);
+  });
+
+  test('local-mode roster reads and deletes never open preference storage',
+      () async {
+    final spy = _PrefsAccessSpy();
+    SharedPreferencesStorePlatform.instance = spy;
+    addTearDown(() => SharedPreferences.setMockInitialValues({}));
+    final gw = RosterGateway(cfg)
+      ..canonical = false
+      ..wsRows = [
+        {'id': 'cold', 'title': 'Cold conversation'},
+      ];
+    gw.answer = (m, _) => m == 'session.delete' ? {'deleted': true} : {};
+    final store = rosterStore(gw, (_) => http.Response('', 404));
+    await store.loadSessions();
+    expect(spy.touched, isFalse,
+        reason: 'a roster read must not block on preference storage');
+    await store.deleteSession('cold');
+    expect(spy.touched, isFalse,
+        reason: 'delete bookkeeping stays in memory until the next local save');
   });
 }
