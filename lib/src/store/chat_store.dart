@@ -4657,8 +4657,22 @@ class ChatStore extends ChangeNotifier {
     return rows;
   }
 
+  /// Monotonic pull token for [loadSessions]. A fetch that STARTED first can
+  /// finish last: REST paging takes seconds while `sessions.changed` fires
+  /// an unawaited pull on every broadcast (>=2s, trailing-edge re-fire), so
+  /// a stale answer applying last would roll the roster back to the
+  /// pre-reply order until a restart. Each pull stamps itself with the
+  /// token it started under and discards its answer when a newer pull has
+  /// begun; a discarded answer always has a newer pull in existence or
+  /// coming, because every `sessions.changed` pulls unconditionally. Never
+  /// reset this token at connect, reconnect or dispose boundaries: zeroing
+  /// a read-ordering token while reads are in flight lets a pre-boundary
+  /// answer apply last and silence every later read.
+  int _rosterFetchSeq = 0;
+
   Future<void> loadSessions() async {
     if (_client.state != GwConnectionState.open) return;
+    final seq = ++_rosterFetchSeq;
     try {
       // REST first: /api/sessions?order=recent carries `last_active`, the
       // per-session activity stamp Hermes Desktop's sidebar sorts on. The
@@ -4679,6 +4693,11 @@ class ChatStore extends ChangeNotifier {
       } else {
         rows = await _wsRoster();
       }
+      // A newer pull began while this one was in flight, so this answer is
+      // stale by construction: drop it instead of overwriting a fresher
+      // roster. The newer pull (or the next `sessions.changed`) applies the
+      // current truth.
+      if (seq != _rosterFetchSeq) return;
       // The gateway broadcasts `sessions.changed` on every DB write (and on
       // the 500ms mtime poll that can fire without a change), so this pull
       // runs often. Re-assigning an identical roster on every pull notified
