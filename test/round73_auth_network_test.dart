@@ -110,4 +110,68 @@ void main() {
     expect(store.needsReauth, isFalse,
         reason: 'a transport failure is not a credential rejection');
   });
+
+  // T2 (fix 3): a cold-start dial whose saved config has an EMPTY bearer but
+  // whose vault holds a valid set must adopt the vault token, not dial bare.
+  test('an empty-bearer dial adopts the vault token before connecting',
+      () async {
+    const base = 'https://gw.example.internal:9119';
+    final tokenStore = OAuthTokenStore();
+    await tokenStore.save(
+        base,
+        NativeTokenSet(
+            accessToken: 'vault-at',
+            refreshToken: 'rt',
+            expiresAt: 9999999999,
+            provider: 'p',
+            userId: 'u'));
+    final runner = OAuthFlowRunner(
+        store: tokenStore,
+        httpClient: MockClient((req) async {
+          throw const SocketException('refresh must not be needed');
+        }));
+    // The saved snapshot lost its bearer (empty), but the vault still has it.
+    final cfg = GatewayConfig(url: base, oauthToken: '');
+    final client = _RecordingClient(cfg);
+    final store =
+        ChatStore(config: cfg, client: client, oauthRunner: runner);
+    addTearDown(store.dispose);
+
+    await expectLater(store.connect(), throwsA(anything));
+    expect(client.presented, 'vault-at',
+        reason: 'the dial must present the vault token, not a bare dial');
+  });
+}
+
+/// A dial seam that runs the store's pre-connect hook, records the bearer the
+/// dial would present, then stops (no socket). Lets a test observe exactly
+/// which credential the dial path settled on.
+class _RecordingClient extends GatewayClient {
+  _RecordingClient(super.config);
+  String? presented;
+  bool ranBeforeConnect = false;
+
+  @override
+  Future<void> connect({bool isReconnect = false}) async {
+    if (beforeConnect != null) {
+      ranBeforeConnect = true;
+      await beforeConnect!();
+    }
+    presented = config.oauthToken;
+    throw GatewayError('stop after recording the presented credential');
+  }
+
+  @override
+  Stream<GwConnectionState> get stateChanges => const Stream.empty();
+  @override
+  Stream<GatewayEvent> get events => const Stream.empty();
+  @override
+  Stream<ServerRequest> get serverRequests => const Stream.empty();
+  @override
+  Future<Map<String, dynamic>> request(String method,
+      [Map<String, dynamic> params = const {}, int timeoutMs = 120000]) async {
+    throw GatewayError('not connected');
+  }
+  @override
+  Future<void> close() async {}
 }
