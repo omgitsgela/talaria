@@ -1188,6 +1188,7 @@ class ChatStore extends ChangeNotifier {
     _processPollTimer?.cancel();
     _processPollTimer = null;
     _processPollArmed = null;
+    _cancelProcessReconcile();
     _processHostGone.clear();
     _subagentPollTimer?.cancel();
     _subagentPollTimer = null;
@@ -1290,6 +1291,16 @@ class ChatStore extends ChangeNotifier {
   Timer? _processPollTimer;
   Duration? _processPollArmed;
 
+  // A bounded, low-frequency reconcile for SETTLED process rows. The registry
+  // prunes a finished row silently after FINISHED_TTL_SECONDS (30 min) with no
+  // event, and the fast poll stops once nothing is running, so without this a
+  // settled row would stand forever after the host forgot it. One timer, only
+  // while settled rows exist and the socket is open; it stops when the panel
+  // empties and is cancelled on session clearing and disposal. Removal still
+  // follows the host's omit (removal-on-omit), never a client-side TTL expiry.
+  Timer? _processReconcileTimer;
+  Duration? _processReconcileArmed;
+
   /// How often to re-ask while the host itself says something is running.
   /// Overridable so a test can watch the cadence without waiting five seconds.
   @visibleForTesting
@@ -1302,6 +1313,16 @@ class ChatStore extends ChangeNotifier {
   /// next to the events already arriving.
   @visibleForTesting
   Duration processDiscoveryInterval = const Duration(seconds: 15);
+
+  /// How often to reconcile settled process rows against the host so a silent
+  /// registry prune is eventually observed. Deliberately slow: this is not a
+  /// fast idle poll, only a bounded backstop for rows the host may forget.
+  @visibleForTesting
+  Duration processReconcileInterval = const Duration(seconds: 60);
+
+  /// Test seam: whether the bounded settled-row reconcile timer is armed.
+  @visibleForTesting
+  bool get processReconcileArmedForTest => _processReconcileTimer != null;
 
   /// Diagnostics: what the host's own answer last said, in the host's terms.
   String get processesDiagnostics {
@@ -1522,12 +1543,19 @@ class ChatStore extends ChangeNotifier {
     // hold a timer open in every conversation, on a phone, for a reply that
     // cannot arrive. Turn end and re-attach still ask.
     final discovering = !settled && _streaming && _processHostTotal != null;
+    final hasProcessRows = _background.values.any((e) => e.kind == 'process');
     if (settled || (!hostRunning && !localRunning && !discovering)) {
       _processPollTimer?.cancel();
       _processPollTimer = null;
       _processPollArmed = null;
+      // The fast poll is off. If settled rows still stand, keep ONE bounded
+      // reconcile so the host's silent prune is eventually observed.
+      _syncProcessReconcile(settled: settled, hasRows: hasProcessRows);
       return;
     }
+    // A fast poll (running or discovery) already covers re-reading; no separate
+    // reconcile is needed while it is armed.
+    _cancelProcessReconcile();
     final base = (hostRunning || localRunning)
         ? processPollInterval
         : processDiscoveryInterval;
@@ -1540,6 +1568,31 @@ class ChatStore extends ChangeNotifier {
     _processPollTimer = Timer.periodic(interval, (_) {
       unawaited(refreshSessionProcesses());
     });
+  }
+
+  /// Arm or stop the bounded settled-row reconcile. It runs only while the
+  /// connection can answer and at least one process row stands; it stops the
+  /// moment the panel empties so an idle conversation holds no timer.
+  void _syncProcessReconcile({required bool settled, required bool hasRows}) {
+    if (settled || !hasRows) {
+      _cancelProcessReconcile();
+      return;
+    }
+    final interval = processReconcileInterval;
+    if (_processReconcileTimer != null && _processReconcileArmed == interval) {
+      return;
+    }
+    _processReconcileTimer?.cancel();
+    _processReconcileArmed = interval;
+    _processReconcileTimer = Timer.periodic(interval, (_) {
+      unawaited(refreshSessionProcesses());
+    });
+  }
+
+  void _cancelProcessReconcile() {
+    _processReconcileTimer?.cancel();
+    _processReconcileTimer = null;
+    _processReconcileArmed = null;
   }
 
   // ── Delegated children (panel hydration) ─────────────────────────────
@@ -8006,6 +8059,7 @@ class ChatStore extends ChangeNotifier {
     _sessRefreshTimer?.cancel();
     _processPollTimer?.cancel();
     _processPollTimer = null;
+    _cancelProcessReconcile();
     _subagentPollTimer?.cancel();
     _subagentPollTimer = null;
     for (final t in _noticeTimers.values) {
