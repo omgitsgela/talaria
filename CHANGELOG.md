@@ -1,3 +1,27 @@
+## 1.6.4
+
+### build 81
+One fix for a bug build 80 shipped with, reported from the phone the same
+day.
+
+- **The steering strip and your queued follow-ups now drain even when the
+  phone missed the turn's end event.** Clearing the strip and draining the
+  queue were wired only to the local terminal event, which phones routinely
+  lose: the repair path that learns from the host that the turn ended fixed
+  the busy flag but not the cleanup, so an accepted steer sat in the strip
+  indefinitely (and double-showed once history replayed it), and queued
+  messages stranded. Cleanup now follows the host's authoritative idle
+  verdict on every path: the idle repair, a session that is gone, and a
+  replayed terminal event after a repair. The repair also unblocks the
+  history pull that the stale flag was holding back, so the accepted steer
+  lands in the transcript without waiting for the next broadcast. The strip
+  clear now retires legacy wildcard-keyed entries with the same ownership
+  rule the display itself uses.
+
+885 tests (+8: lost-terminal, replay ordering, double-show geometry,
+wildcard retirement, queue stranding), analyze at the 24-issue baseline.
+The interleavings are proved in tests; device behavior awaits your install.
+
 ## 1.6.3
 
 ### build 80
