@@ -1,5 +1,8 @@
 import 'dart:async';
 
+// fake_async ships transitively with flutter_test; imported directly for the
+// bounded-reconcile timer test without adding a pubspec dependency.
+// ignore: depend_on_referenced_packages
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';

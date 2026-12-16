@@ -2133,8 +2133,20 @@ class ChatStore extends ChangeNotifier {
   GoalStatus? get activeGoal => _activeGoal;
 
   /// Serialize concurrent `goal status` pulls so a slow response can never
-  /// overwrite a fresher one.
+  /// overwrite a fresher one. Coalescing is keyed to the session that asked:
+  /// a request for a DIFFERENT conversation owes its own read rather than
+  /// joining one that can only answer for the old session.
   Future<void>? _goalRefreshInFlight;
+  String? _goalRefreshSid;
+
+  /// Freshness tokens for goal state, mirroring the process panel's seq pair.
+  /// A read captures [_goalReadSeq] before it asks and may apply only if no
+  /// newer verdict (a later read or an authoritative session.control.update)
+  /// has been applied since. NEVER reset these at a connection or session
+  /// boundary: zeroing them lets a pre-boundary answer apply last and raise
+  /// the watermark above every later read.
+  int _goalReadSeq = 0;
+  int _goalAppliedSeq = 0;
 
   /// Best-effort refresh of the active session's goal bar. Returns immediately
   /// (and no-ops) when there is no live session. Swallows all errors: an
@@ -2144,24 +2156,33 @@ class ChatStore extends ChangeNotifier {
     final sid = _activeSessionId;
     if (sid == null || sid.isEmpty || _loadingSession) return;
     if (_client.state != GwConnectionState.open) return;
-    // Coalesce: reuse an in-flight pull so a burst of triggers (session switch
-    // + turn end + /goal) doesn't fan out into many parallel RPCs.
+    // Coalesce only a same-session in-flight pull. A different session must
+    // owe its own read; joining the old one would discard its answer (wrong
+    // sid) and never ask about the conversation now on screen.
     final inFlight = _goalRefreshInFlight;
-    if (inFlight != null) return inFlight;
+    if (inFlight != null && _goalRefreshSid == sid) return inFlight;
     final fut = _doRefreshGoal(sid);
+    _goalRefreshSid = sid;
     _goalRefreshInFlight = fut;
     try {
       await fut;
     } finally {
-      _goalRefreshInFlight = null;
+      if (identical(_goalRefreshInFlight, fut)) {
+        _goalRefreshInFlight = null;
+        _goalRefreshSid = null;
+      }
     }
   }
 
   Future<void> _doRefreshGoal(String sid) async {
+    final seq = ++_goalReadSeq;
     try {
       final res = await _client.request('slash.exec',
           {'session_id': sid, 'command': 'goal status'});
-      if (_disposed || sid != _activeSessionId) return; // stale after a switch
+      // Stale after a switch, or superseded by a newer authoritative verdict
+      // (a session.control.update event or a later read) while in flight.
+      if (_disposed || sid != _activeSessionId || seq < _goalAppliedSeq) return;
+      _goalAppliedSeq = seq;
       final output = (res['output'] ?? '').toString();
       final result = parseGoalStatusText(output);
       if (result is GoalParseNone) {
@@ -2188,6 +2209,47 @@ class ChatStore extends ChangeNotifier {
       // GoalParseUnchanged: keep the previous state (unrecognized line).
     } catch (_) {
       // Best-effort: never surface a goal-fetch failure as an error state.
+    }
+  }
+
+  /// Apply the goal portion of an authoritative `session.control.update`
+  /// snapshot. A present `goal: null` is an authoritative clear (drop the bar);
+  /// an ABSENT goal key is a sparse payload carrying no goal information and
+  /// keeps the current bar. A `done` goal stays visible until explicit dismiss
+  /// (round11); only a clear drops it. The GoalStatus model carries no
+  /// subgoals/gates fields, so only title/status/detail are mapped.
+  void _applyControlGoal(Map<dynamic, dynamic> control) {
+    if (!control.containsKey('goal')) return; // sparse: no information
+    final goal = control['goal'];
+    // This event is the newest verdict: raise the applied watermark above any
+    // read already in flight so a stale answer cannot resurrect an older goal.
+    _goalAppliedSeq = ++_goalReadSeq;
+    if (goal == null) {
+      if (_activeGoal != null) {
+        _activeGoal = null;
+        _notify();
+      }
+      return;
+    }
+    if (goal is! Map) return; // malformed: keep current state
+    final title = (goal['title'] ?? '').toString().trim();
+    final status = (goal['status'] ?? '').toString();
+    if (title.isEmpty || status.isEmpty) return;
+    String? detail;
+    final used = goal['turns_used'];
+    final max = goal['max_turns'];
+    if (used is num && max is num && max > 0) {
+      detail = '${used.toInt()}/${max.toInt()} turns';
+    }
+    final next = GoalStatus(
+        status: status, title: title, detail: detail, updatedAt: DateTime.now());
+    final cur = _activeGoal;
+    if (cur == null ||
+        cur.title != next.title ||
+        cur.status != next.status ||
+        cur.detail != next.detail) {
+      _activeGoal = next;
+      _notify();
     }
   }
 
@@ -3745,6 +3807,23 @@ class ChatStore extends ChangeNotifier {
           if (_meaningfulStatusKinds.contains(kind)) {
             _statusLine = ev.text.isNotEmpty ? ev.text : ev.name;
           }
+          // A process completion/kill push is a hint that the host's registry
+          // changed. Re-read the authoritative process.list so removal-on-omit
+          // drops a row the host no longer lists; the push alone only paints a
+          // status line and would leave a phantom row standing.
+          if (kind == 'process') {
+            unawaited(refreshSessionProcesses());
+          }
+        }
+        break;
+      case 'session.control.update':
+        // The gateway publishes EVERY goal mutation here and serializes a
+        // cleared goal as goal:null. A goal clear writes state_meta, not the
+        // sessions table, so sessions.changed never fires for it: this event
+        // is the only signal an idle conversation's goal bar gets.
+        if (isActive) {
+          final control = ev.payload['control'];
+          if (control is Map) _applyControlGoal(control);
         }
         break;
       case 'tool.start':
