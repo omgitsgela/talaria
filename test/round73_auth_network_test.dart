@@ -179,6 +179,76 @@ void main() {
         reason: 'the store must surface sign-in guidance for a gate rejection');
     expect(store.reauthExplanation, isNotEmpty);
   });
+
+  // T4 (fix 8, F8): the interleaving IS the test. A pre-connect refresh POST is
+  // held open; a fresh sign-in saves B; the store is disposed (orphaning the
+  // in-flight refresh); ONLY THEN does the slow refresh answer arrive with a
+  // rotated A'. The orphaned answer must never overwrite B. A sequential test
+  // proves nothing.
+  test('an orphaned slow refresh never overwrites a credential saved after it '
+      'started', () async {
+    const base = 'https://gw.example.internal:9119';
+    final tokenStore = OAuthTokenStore();
+    final setA = NativeTokenSet(
+        accessToken: 'at-A',
+        refreshToken: 'rt-A',
+        expiresAt: 1,
+        provider: 'p',
+        userId: 'u');
+    await tokenStore.save(base, setA);
+
+    final refreshStarted = Completer<void>();
+    final refreshGate = Completer<http.Response>();
+    final runner = OAuthFlowRunner(
+        store: tokenStore,
+        httpClient: MockClient((req) async {
+          if (req.url.path.contains('refresh')) {
+            if (!refreshStarted.isCompleted) refreshStarted.complete();
+            return refreshGate.future;
+          }
+          return http.Response('{}', 200);
+        }));
+    final cfg = GatewayConfig(url: base, oauthToken: 'at-A');
+    final store = ChatStore(
+        config: cfg, client: _RecordingClient(cfg), oauthRunner: runner);
+
+    // Refresh #1 is in flight: the same refresh the pre-dial hook runs, held
+    // open at the POST so the interleaving below lands while it is suspended.
+    final refreshFuture = runner.refresh(base, setA);
+    await refreshStarted.future;
+
+    // A fresh sign-in completes and saves B while #1 is still open.
+    final setB = NativeTokenSet(
+        accessToken: 'at-B',
+        refreshToken: 'rt-B',
+        expiresAt: 9999999999,
+        provider: 'p',
+        userId: 'u');
+    await tokenStore.save(base, setB);
+
+    // The store is disposed: the in-flight refresh is now orphaned.
+    store.dispose();
+
+    // ONLY NOW does the slow refresh answer arrive, carrying a rotated A'.
+    refreshGate.complete(http.Response(
+        jsonEncode({
+          'access_token': '***',
+          'refresh_token': '***',
+          'expires_at': 9999999999,
+          'provider': 'p',
+          'user_id': 'u',
+        }),
+        200));
+    await refreshFuture;
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+
+    final vault = await tokenStore.load(base);
+    expect(vault, isNotNull);
+    expect(vault!.accessToken, 'at-B',
+        reason: 'the orphaned refresh must not overwrite the fresh sign-in');
+    expect(vault.refreshToken, 'rt-B',
+        reason: 'the fresh refresh token must survive the stale rotation');
+  });
 }
 
 /// A dial seam that runs the store's pre-connect hook, records the bearer the
