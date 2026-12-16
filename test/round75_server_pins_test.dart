@@ -31,6 +31,8 @@ class RosterGateway extends GatewayClient {
   @override
   Stream<GwConnectionState> get stateChanges => statesOut.stream;
   @override
+  Future<void> connect({bool isReconnect = false}) async {}
+  @override
   Future<Map<String, dynamic>> request(String method,
       [Json params = const {}, int timeoutMs = 120000]) async {
     calls.add((method, params));
@@ -75,7 +77,14 @@ Future<void> showRoster(WidgetTester tester, ChatStore store) async {
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.resetPhysicalSize);
   addTearDown(tester.view.resetDevicePixelRatio);
-  await tester.pumpWidget(MaterialApp(home: SessionsSheet(store: store)));
+  await tester.pumpWidget(MaterialApp(
+    builder: (context, child) => MediaQuery(
+      data: MediaQuery.of(context)
+          .copyWith(textScaler: const TextScaler.linear(0.85)),
+      child: child!,
+    ),
+    home: SessionsSheet(store: store),
+  ));
   await tester.pump();
 }
 
@@ -283,6 +292,54 @@ void main() {
     await reopened.loadSessions();
     expect(next.callsFor('session.mutate'), isEmpty);
     expect(reopened.isPinned('cold'), isFalse);
+  });
+
+  testWidgets('WS picker without a revision uses the exact-id dashboard fence',
+      (tester) async {
+    final gw = RosterGateway(cfg)
+      ..wsRows = [pinRow(false)..remove('runtime_revision')];
+    gw.answer = (method, params) {
+      if (method != 'session.mutate') return {};
+      gw.wsRows = [pinRow(true)..remove('runtime_revision')];
+      return pinReceipt(params);
+    };
+    final store = rosterStore(
+        gw,
+        (request) => request.url.path == '/api/sessions/cold/mutation-snapshot'
+            ? http.Response(
+                '{"session_id":"cold","runtime_revision":11,"exists":true}',
+                200)
+            : http.Response('', 404));
+    await store.loadSessions();
+    await showRoster(tester, store);
+    await choosePin(tester);
+    expect(gw.callsFor('session.mutate').single['expected_revision'], 11);
+    expect(gw.callsFor('session.resume'), isEmpty);
+    expect(store.isPinned('cold'), isTrue);
+  });
+
+  testWidgets('WS-only cold pins use a fenced refusal to learn the revision',
+      (tester) async {
+    final gw = RosterGateway(cfg)
+      ..wsRows = [pinRow(false)..remove('runtime_revision')];
+    gw.answer = (method, params) {
+      if (method != 'session.mutate') return {};
+      if (params['expected_revision'] != 12) {
+        throw GatewayError('Refused',
+            code: 4001, data: {'reason': 'revision_conflict', 'revision': 12});
+      }
+      gw.wsRows = [pinRow(true)..remove('runtime_revision')];
+      return pinReceipt(params);
+    };
+    final store = rosterStore(gw, (_) => http.Response('', 404));
+    await store.loadSessions();
+    await showRoster(tester, store);
+    await choosePin(tester);
+    final writes = gw.callsFor('session.mutate');
+    expect(writes.map((p) => p['expected_revision']), [0, 12]);
+    expect(writes.first['request_id'], isNot(writes.last['request_id']));
+    expect(gw.callsFor('session.resume'), isEmpty);
+    expect(store.isPinned('cold'), isTrue);
   });
 
   testWidgets('sidecar skips migration and persists its local popup toggle',
