@@ -755,8 +755,9 @@ class ChatStore extends ChangeNotifier {
     // bug unreadable on the phone.
     if (_pausedWithNothingLive) return 'stalled';
     if (_streaming) return 'working';
-    if (_activeSessionId != null && _activeStoredSessionId == null)
+    if (_activeSessionId != null && _activeStoredSessionId == null) {
       return 'draft';
+    }
     switch (_lastGatewayStatus) {
       case 'waiting':
         return 'needs-input';
@@ -1794,8 +1795,9 @@ class ChatStore extends ChangeNotifier {
   /// Reports the READ count, not only the row count: a panel with rows cannot
   /// distinguish "the host has none" from "this app never asked".
   String get subagentsDiagnostics {
-    if (_subagentListUnsupported)
+    if (_subagentListUnsupported) {
       return 'subagent.list unsupported by the host';
+    }
     if (_subagentHostTotal == null) {
       if (_subagentListFailures > 0) {
         return 'subagent.list unanswered ($_subagentListFailures read failure(s))';
@@ -3939,8 +3941,7 @@ class ChatStore extends ChangeNotifier {
       } else {
         // An answer with no verifiable value: re-read the flag from the next
         // session.info rather than guessing which way the toggle moved.
-        _statusLine =
-            'YOLO state unconfirmed — waiting for the gateway to report it';
+        _statusLine = 'YOLO state unconfirmed — waiting for the gateway to report it';
         _notify();
       }
     } catch (e) {
@@ -6494,8 +6495,9 @@ class ChatStore extends ChangeNotifier {
     for (final image in List<PendingAttachment>.of(_queuedImages.values)) {
       final ref =
           await attachImageBytes(image.bytes!, filename: image.filename);
-      if (_disposed || generation != _attachGen || sid != _activeSessionId)
+      if (_disposed || generation != _attachGen || sid != _activeSessionId) {
         return false;
+      }
       if (!_pendingAttachments.contains(ref)) return false;
       _queuedImages.remove(image.ref);
     }
