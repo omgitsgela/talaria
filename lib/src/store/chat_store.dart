@@ -1188,6 +1188,7 @@ class ChatStore extends ChangeNotifier {
     _processPollTimer?.cancel();
     _processPollTimer = null;
     _processPollArmed = null;
+    _cancelProcessReconcile();
     _processHostGone.clear();
     _subagentPollTimer?.cancel();
     _subagentPollTimer = null;
@@ -1290,6 +1291,16 @@ class ChatStore extends ChangeNotifier {
   Timer? _processPollTimer;
   Duration? _processPollArmed;
 
+  // A bounded, low-frequency reconcile for SETTLED process rows. The registry
+  // prunes a finished row silently after FINISHED_TTL_SECONDS (30 min) with no
+  // event, and the fast poll stops once nothing is running, so without this a
+  // settled row would stand forever after the host forgot it. One timer, only
+  // while settled rows exist and the socket is open; it stops when the panel
+  // empties and is cancelled on session clearing and disposal. Removal still
+  // follows the host's omit (removal-on-omit), never a client-side TTL expiry.
+  Timer? _processReconcileTimer;
+  Duration? _processReconcileArmed;
+
   /// How often to re-ask while the host itself says something is running.
   /// Overridable so a test can watch the cadence without waiting five seconds.
   @visibleForTesting
@@ -1302,6 +1313,16 @@ class ChatStore extends ChangeNotifier {
   /// next to the events already arriving.
   @visibleForTesting
   Duration processDiscoveryInterval = const Duration(seconds: 15);
+
+  /// How often to reconcile settled process rows against the host so a silent
+  /// registry prune is eventually observed. Deliberately slow: this is not a
+  /// fast idle poll, only a bounded backstop for rows the host may forget.
+  @visibleForTesting
+  Duration processReconcileInterval = const Duration(seconds: 60);
+
+  /// Test seam: whether the bounded settled-row reconcile timer is armed.
+  @visibleForTesting
+  bool get processReconcileArmedForTest => _processReconcileTimer != null;
 
   /// Diagnostics: what the host's own answer last said, in the host's terms.
   String get processesDiagnostics {
@@ -1522,12 +1543,19 @@ class ChatStore extends ChangeNotifier {
     // hold a timer open in every conversation, on a phone, for a reply that
     // cannot arrive. Turn end and re-attach still ask.
     final discovering = !settled && _streaming && _processHostTotal != null;
+    final hasProcessRows = _background.values.any((e) => e.kind == 'process');
     if (settled || (!hostRunning && !localRunning && !discovering)) {
       _processPollTimer?.cancel();
       _processPollTimer = null;
       _processPollArmed = null;
+      // The fast poll is off. If settled rows still stand, keep ONE bounded
+      // reconcile so the host's silent prune is eventually observed.
+      _syncProcessReconcile(settled: settled, hasRows: hasProcessRows);
       return;
     }
+    // A fast poll (running or discovery) already covers re-reading; no separate
+    // reconcile is needed while it is armed.
+    _cancelProcessReconcile();
     final base = (hostRunning || localRunning)
         ? processPollInterval
         : processDiscoveryInterval;
@@ -1540,6 +1568,31 @@ class ChatStore extends ChangeNotifier {
     _processPollTimer = Timer.periodic(interval, (_) {
       unawaited(refreshSessionProcesses());
     });
+  }
+
+  /// Arm or stop the bounded settled-row reconcile. It runs only while the
+  /// connection can answer and at least one process row stands; it stops the
+  /// moment the panel empties so an idle conversation holds no timer.
+  void _syncProcessReconcile({required bool settled, required bool hasRows}) {
+    if (settled || !hasRows) {
+      _cancelProcessReconcile();
+      return;
+    }
+    final interval = processReconcileInterval;
+    if (_processReconcileTimer != null && _processReconcileArmed == interval) {
+      return;
+    }
+    _processReconcileTimer?.cancel();
+    _processReconcileArmed = interval;
+    _processReconcileTimer = Timer.periodic(interval, (_) {
+      unawaited(refreshSessionProcesses());
+    });
+  }
+
+  void _cancelProcessReconcile() {
+    _processReconcileTimer?.cancel();
+    _processReconcileTimer = null;
+    _processReconcileArmed = null;
   }
 
   // ── Delegated children (panel hydration) ─────────────────────────────
@@ -2133,8 +2186,20 @@ class ChatStore extends ChangeNotifier {
   GoalStatus? get activeGoal => _activeGoal;
 
   /// Serialize concurrent `goal status` pulls so a slow response can never
-  /// overwrite a fresher one.
+  /// overwrite a fresher one. Coalescing is keyed to the session that asked:
+  /// a request for a DIFFERENT conversation owes its own read rather than
+  /// joining one that can only answer for the old session.
   Future<void>? _goalRefreshInFlight;
+  String? _goalRefreshSid;
+
+  /// Freshness tokens for goal state, mirroring the process panel's seq pair.
+  /// A read captures [_goalReadSeq] before it asks and may apply only if no
+  /// newer verdict (a later read or an authoritative session.control.update)
+  /// has been applied since. NEVER reset these at a connection or session
+  /// boundary: zeroing them lets a pre-boundary answer apply last and raise
+  /// the watermark above every later read.
+  int _goalReadSeq = 0;
+  int _goalAppliedSeq = 0;
 
   /// Best-effort refresh of the active session's goal bar. Returns immediately
   /// (and no-ops) when there is no live session. Swallows all errors: an
@@ -2144,24 +2209,33 @@ class ChatStore extends ChangeNotifier {
     final sid = _activeSessionId;
     if (sid == null || sid.isEmpty || _loadingSession) return;
     if (_client.state != GwConnectionState.open) return;
-    // Coalesce: reuse an in-flight pull so a burst of triggers (session switch
-    // + turn end + /goal) doesn't fan out into many parallel RPCs.
+    // Coalesce only a same-session in-flight pull. A different session must
+    // owe its own read; joining the old one would discard its answer (wrong
+    // sid) and never ask about the conversation now on screen.
     final inFlight = _goalRefreshInFlight;
-    if (inFlight != null) return inFlight;
+    if (inFlight != null && _goalRefreshSid == sid) return inFlight;
     final fut = _doRefreshGoal(sid);
+    _goalRefreshSid = sid;
     _goalRefreshInFlight = fut;
     try {
       await fut;
     } finally {
-      _goalRefreshInFlight = null;
+      if (identical(_goalRefreshInFlight, fut)) {
+        _goalRefreshInFlight = null;
+        _goalRefreshSid = null;
+      }
     }
   }
 
   Future<void> _doRefreshGoal(String sid) async {
+    final seq = ++_goalReadSeq;
     try {
       final res = await _client.request('slash.exec',
           {'session_id': sid, 'command': 'goal status'});
-      if (_disposed || sid != _activeSessionId) return; // stale after a switch
+      // Stale after a switch, or superseded by a newer authoritative verdict
+      // (a session.control.update event or a later read) while in flight.
+      if (_disposed || sid != _activeSessionId || seq < _goalAppliedSeq) return;
+      _goalAppliedSeq = seq;
       final output = (res['output'] ?? '').toString();
       final result = parseGoalStatusText(output);
       if (result is GoalParseNone) {
@@ -2188,6 +2262,47 @@ class ChatStore extends ChangeNotifier {
       // GoalParseUnchanged: keep the previous state (unrecognized line).
     } catch (_) {
       // Best-effort: never surface a goal-fetch failure as an error state.
+    }
+  }
+
+  /// Apply the goal portion of an authoritative `session.control.update`
+  /// snapshot. A present `goal: null` is an authoritative clear (drop the bar);
+  /// an ABSENT goal key is a sparse payload carrying no goal information and
+  /// keeps the current bar. A `done` goal stays visible until explicit dismiss
+  /// (round11); only a clear drops it. The GoalStatus model carries no
+  /// subgoals/gates fields, so only title/status/detail are mapped.
+  void _applyControlGoal(Map<dynamic, dynamic> control) {
+    if (!control.containsKey('goal')) return; // sparse: no information
+    final goal = control['goal'];
+    // This event is the newest verdict: raise the applied watermark above any
+    // read already in flight so a stale answer cannot resurrect an older goal.
+    _goalAppliedSeq = ++_goalReadSeq;
+    if (goal == null) {
+      if (_activeGoal != null) {
+        _activeGoal = null;
+        _notify();
+      }
+      return;
+    }
+    if (goal is! Map) return; // malformed: keep current state
+    final title = (goal['title'] ?? '').toString().trim();
+    final status = (goal['status'] ?? '').toString();
+    if (title.isEmpty || status.isEmpty) return;
+    String? detail;
+    final used = goal['turns_used'];
+    final max = goal['max_turns'];
+    if (used is num && max is num && max > 0) {
+      detail = '${used.toInt()}/${max.toInt()} turns';
+    }
+    final next = GoalStatus(
+        status: status, title: title, detail: detail, updatedAt: DateTime.now());
+    final cur = _activeGoal;
+    if (cur == null ||
+        cur.title != next.title ||
+        cur.status != next.status ||
+        cur.detail != next.detail) {
+      _activeGoal = next;
+      _notify();
     }
   }
 
@@ -3745,6 +3860,23 @@ class ChatStore extends ChangeNotifier {
           if (_meaningfulStatusKinds.contains(kind)) {
             _statusLine = ev.text.isNotEmpty ? ev.text : ev.name;
           }
+          // A process completion/kill push is a hint that the host's registry
+          // changed. Re-read the authoritative process.list so removal-on-omit
+          // drops a row the host no longer lists; the push alone only paints a
+          // status line and would leave a phantom row standing.
+          if (kind == 'process') {
+            unawaited(refreshSessionProcesses());
+          }
+        }
+        break;
+      case 'session.control.update':
+        // The gateway publishes EVERY goal mutation here and serializes a
+        // cleared goal as goal:null. A goal clear writes state_meta, not the
+        // sessions table, so sessions.changed never fires for it: this event
+        // is the only signal an idle conversation's goal bar gets.
+        if (isActive) {
+          final control = ev.payload['control'];
+          if (control is Map) _applyControlGoal(control);
         }
         break;
       case 'tool.start':
@@ -7946,6 +8078,7 @@ class ChatStore extends ChangeNotifier {
     _sessRefreshTimer?.cancel();
     _processPollTimer?.cancel();
     _processPollTimer = null;
+    _cancelProcessReconcile();
     _subagentPollTimer?.cancel();
     _subagentPollTimer = null;
     for (final t in _noticeTimers.values) {
