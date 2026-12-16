@@ -536,6 +536,7 @@ class ChatStore extends ChangeNotifier {
     String? sessionId,
     bool generation = false,
     int? expectedGeneration,
+    int? expectedRevision,
     bool retryStale = true,
   }) async {
     final sid = sessionId ?? _activeSessionId;
@@ -562,12 +563,29 @@ class ChatStore extends ChangeNotifier {
       return {
         'session_id': sid,
         'request_id': requestId,
-        'expected_revision': _revisions[sid] ?? 0,
+        'expected_revision': expectedRevision ?? _revisions[sid] ?? 0,
         'operation': operation,
         'payload': payload,
         if (g != null) 'expected_generation': g,
       };
     }
+
+    if (operation == 'sidebar') {
+      final write = params();
+      try {
+        return await _client.request('session.mutate', write, 8000);
+      } on GatewayError catch (e) {
+        // The client uses a code-less GatewayError for a local RPC timeout.
+        // Only an ambiguous timeout may replay the same request and fence.
+        if (e.code != null || !e.message.startsWith('request timed out ')) {
+          rethrow;
+        }
+        return _client.request('session.mutate', write, 8000);
+      } on TimeoutException {
+        return _client.request('session.mutate', write, 8000);
+      }
+    }
+
     try {
       final res = await _client.request('session.mutate', params());
       _noteMutationRevision(sid, res);
@@ -2410,14 +2428,19 @@ class ChatStore extends ChangeNotifier {
     _notify();
   }
 
-  // ── Pinned conversations (client-side preference) ─────────────────
-  // The gateway has a DB-level pin column but does NOT expose a `session.pin`
-  // RPC over the wire, and the `session.list` row does not carry a `pinned`
-  // flag. So pinning is a per-client preference, persisted in the app
-  // (keyed to the gateway host, like the model-picker bookmarks). The store
-  // owns the pure set + ordering logic (unit-testable, no SharedPreferences);
-  // the Sessions sheet loads/saves the actual prefs and mirrors them here.
+  // The roster owns server pins after the host supplies a pin flag. Older
+  // sidecars keep the same host-keyed local preference, never a second vote
+  // over an explicit server false.
   final Set<String> _pinned = {};
+  final Map<String, bool> _pendingPins = {};
+  bool _serverPins = false;
+  Future<void>? _localPinsLoad;
+  Future<bool>? _pinMigration;
+  bool _pinMigrationChecked = false;
+  String get _pinHost =>
+      Uri.tryParse(config.baseUrl)?.host ?? config.baseUrl.trim();
+  String get _pinsKey => 'talaria.pins.$_pinHost';
+  String get _pinsMigratedKey => 'talaria.serverPinsMigrated.$_pinHost';
   Set<String> get pinnedIds => Set.unmodifiable(_pinned);
 
   /// True when the conversation with stored id [id] is pinned to the top.
@@ -2455,15 +2478,17 @@ class ChatStore extends ChangeNotifier {
         .length;
   }
 
-  /// Add every id in [ids] to the pinned set (used to hydrate the in-memory
-  /// set from the persisted prefs). Idempotent; notifies only on change.
+  /// Replace or add to the pin set and notify only when membership changes.
   void applyPinned(Iterable<String> ids, {bool clear = false}) {
-    if (clear) _pinned.clear();
-    final before = _pinned.length;
-    for (final id in ids) {
-      if (id.isNotEmpty) _pinned.add(id);
-    }
-    if (_pinned.length != before) _notify();
+    final next = <String>{
+      if (!clear) ..._pinned,
+      ...ids.where((id) => id.isNotEmpty),
+    };
+    if (setEquals(next, _pinned)) return;
+    _pinned
+      ..clear()
+      ..addAll(next);
+    _notify();
   }
 
   /// Toggle the pinned state of the conversation with stored id [id].
@@ -2477,6 +2502,192 @@ class ChatStore extends ChangeNotifier {
     }
     _notify();
     return now;
+  }
+
+  Future<void> _loadLocalPins() => _localPinsLoad ??= () async {
+        try {
+          final prefs = await SharedPreferences.getInstance();
+          final ids = prefs.getStringList(_pinsKey);
+          if (!_disposed && !_serverPins && ids != null) {
+            applyPinned(ids, clear: true);
+          }
+        } catch (_) {
+          // Local pins remain usable if preference storage is unavailable.
+        }
+      }();
+
+  Future<void> _saveLocalPins() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setStringList(_pinsKey, _pinned.toList());
+    } catch (_) {
+      // Keep the local change in memory.
+    }
+  }
+
+  void _syncServerPins() {
+    applyPinned([
+      for (final row in _sessions)
+        if (_pendingPins[row.id] ?? row.pinned ?? false) row.id,
+    ], clear: true);
+  }
+
+  /// Set a roster pin, returning a message suitable for the picker on failure.
+  Future<String?> setPinned(String id, bool pinned) async {
+    if (!_serverPins) await _loadLocalPins();
+    if (_disposed) return null;
+    if (!_serverPins) {
+      if (isPinned(id) != pinned) togglePin(id);
+      await _saveLocalPins();
+      return null;
+    }
+    if (_pinMigration case final migration?) await migration;
+    if (_disposed) return null;
+    if (_pendingPins.containsKey(id)) {
+      return 'A pin change is already in progress.';
+    }
+    final index = _sessions.indexWhere((row) => row.id == id);
+    if (index < 0) return 'Could not update pin: not_found';
+    final revision = _sessions[index].runtimeRevision;
+    _pendingPins[id] = pinned;
+    _syncServerPins();
+    try {
+      await _writeSidebarPin(id, pinned, revision);
+      return null;
+    } catch (e) {
+      final reason = e is GatewayError ? _refusalReason(e) : null;
+      return 'Could not update pin: ${reason ?? _shortError(e)}';
+    } finally {
+      _pendingPins.remove(id);
+      if (!_disposed) {
+        _syncServerPins();
+        unawaited(loadSessions());
+      }
+    }
+  }
+
+  Future<void> _writeSidebarPin(String id, bool pinned, int? revision) async {
+    final known = revision ?? await _http.sidebarRevision(id);
+    if (_disposed) throw GatewayError('Conversation roster is closed');
+    var fence = known ?? 0;
+    Future<Map<String, dynamic>> send() => _mutate(
+          'sidebar', {'pinned': pinned},
+          sessionId: id, expectedRevision: fence, retryStale: false,
+        );
+    Map<String, dynamic> receipt;
+    try {
+      receipt = await send();
+    } on GatewayError catch (e) {
+      final data = e.data;
+      final fresh = data is Map ? data['revision'] : null;
+      if (e.code != 4001 ||
+          _refusalReason(e) != 'revision_conflict' ||
+          fresh is! int ||
+          fresh <= fence) {
+        rethrow;
+      }
+      // WS-only picker pages can omit the fence. An initial zero CAS cannot
+      // write a nonzero row; its definite refusal supplies the exact fence for
+      // one NEW write. A conflict on a known fence is surfaced, never retried.
+      if (known != null) {
+        _updatePinRow(id, fresh);
+        rethrow;
+      }
+      fence = fresh;
+      receipt = await send();
+    }
+    final committed = receipt['revision'];
+    if (receipt['session_id'] != id ||
+        receipt['operation'] != 'sidebar' ||
+        receipt['pinned'] != pinned ||
+        committed is! int || committed < fence) {
+      throw GatewayError('Gateway returned a mismatched sidebar receipt');
+    }
+    if (_disposed) return;
+    // A roster read already underway may have been served before this commit.
+    ++_rosterFetchSeq;
+    _updatePinRow(id, committed, pinned: pinned);
+    if (committed > (_revisions[id] ?? -1)) _revisions[id] = committed;
+    if (id == _activeSessionId && committed > (_revision ?? -1)) {
+      _noteMutationRevision(id, receipt);
+    }
+  }
+
+  void _updatePinRow(String id, int revision, {bool? pinned}) {
+    final index = _sessions.indexWhere((row) => row.id == id);
+    if (index < 0) return;
+    final row = _sessions[index];
+    if (revision < (row.runtimeRevision ?? -1)) return;
+    _sessions[index] = row.copyWithSidebar(pinned: pinned, revision: revision);
+  }
+
+  Future<bool> _migrateLocalPins() async {
+    var wrote = false;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final ids = prefs.getStringList(_pinsKey)
+          ?.where((id) => id.isNotEmpty).toSet();
+      if (ids == null || ids.isEmpty || prefs.getBool(_pinsMigratedKey) == true) {
+        _pinMigrationChecked = true;
+        return false;
+      }
+      for (final id in ids) {
+        if (_disposed) return wrote;
+        final index = _sessions.indexWhere((row) => row.id == id);
+        try {
+          final revision = index < 0 ? null : _sessions[index].runtimeRevision;
+          await _writeSidebarPin(id, true, revision);
+          wrote = true;
+          if (!_disposed) _syncServerPins();
+        } catch (e) {
+          final reason = e is GatewayError ? _refusalReason(e) : null;
+          if (reason != 'not_found') {
+            debugPrint('Could not migrate local pin: ${reason ?? _shortError(e)}');
+          }
+        }
+      }
+      if (!_disposed && await prefs.setBool(_pinsMigratedKey, true)) {
+        _pinMigrationChecked = true;
+        await prefs.remove(_pinsKey);
+      }
+    } catch (_) {
+      // A preference failure must not change which pins the server reports.
+    }
+    return wrote;
+  }
+
+  Future<void> _refreshPinMode() async {
+    if (!_serverPins) {
+      await _loadLocalPins();
+      return;
+    }
+    if (_pinMigration case final migration?) {
+      await migration;
+      return;
+    }
+    if (_pinMigrationChecked) return;
+    final migration = _migrateLocalPins();
+    _pinMigration = migration;
+    final wrote = await migration;
+    _pinMigration = null;
+    if (wrote && !_disposed) await loadSessions();
+  }
+
+  Future<void> _discardDeletedPin(String id) async {
+    if (_pinned.remove(id)) _notify();
+    if (!_serverPins) {
+      await _saveLocalPins();
+    } else {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        final ids = prefs.getStringList(_pinsKey);
+        if (ids != null && ids.remove(id)) {
+          await prefs.setStringList(_pinsKey, ids);
+        }
+      } catch (_) {
+        // The server already retired the row.
+      }
+    }
   }
 
   // ── Roster segmentation (pinned + time buckets) ───────────────────
@@ -4877,6 +5088,7 @@ class ChatStore extends ChangeNotifier {
           final res = await _client.request('session.list', {
             'scope': 'stored',
             'limit': 200,
+            'picker': true,
             if (cursor != null && cursor.isNotEmpty) 'cursor': cursor,
           });
           final list = res['sessions'];
@@ -4956,17 +5168,34 @@ class ChatStore extends ChangeNotifier {
       // stale by construction: drop it instead of overwriting a fresher
       // roster. The newer pull (or the next `sessions.changed`) applies the
       // current truth.
-      if (seq != _rosterFetchSeq) return;
-      // The gateway broadcasts `sessions.changed` on every DB write (and on
-      // the 500ms mtime poll that can fire without a change), so this pull
-      // runs often. Re-assigning an identical roster on every pull notified
-      // every store listener — including the transcript's rebuild. Skip when
-      // nothing changed.
-      if (_rosterEqual(_sessions, rows)) return;
-      _sessions
-        ..clear()
-        ..addAll(rows);
-      if (!_disposed) notifyListeners();
+      if (_disposed || seq != _rosterFetchSeq) return;
+      if (rest != null || _rosterCanonical == true) {
+        _serverPins |= rows.any((row) => row.pinned != null);
+      }
+      if (_serverPins) {
+        // Picker pages can omit revisions. Preserve a known exact fence, but
+        // let any explicit pin flag in a fresh snapshot replace the receipt.
+        final previous = {for (final row in _sessions) row.id: row};
+        rows = [
+          for (final row in rows)
+            row.copyWithSidebar(
+              pinned: row.pinned ?? previous[row.id]?.pinned,
+              revision:
+                  row.runtimeRevision ?? previous[row.id]?.runtimeRevision,
+            ),
+        ];
+      }
+      // sessions.changed can fire without a changed roster. Do not rebuild
+      // the transcript just because a read returned the same rows.
+      final changed = !_rosterEqual(_sessions, rows);
+      if (changed) {
+        _sessions
+          ..clear()
+          ..addAll(rows);
+      }
+      if (_serverPins) _syncServerPins();
+      if (changed) notifyListeners();
+      await _refreshPinMode();
     } catch (_) {
       // Roster load is best-effort.
     }
@@ -4983,7 +5212,9 @@ class ChatStore extends ChangeNotifier {
           x.preview != y.preview ||
           x.startedAt != y.startedAt ||
           x.lastActiveAt != y.lastActiveAt ||
-          x.messageCount != y.messageCount) {
+          x.messageCount != y.messageCount ||
+          x.pinned != y.pinned ||
+          x.runtimeRevision != y.runtimeRevision) {
         return false;
       }
     }
@@ -5653,6 +5884,7 @@ class ChatStore extends ChangeNotifier {
         _resetTrackedStatus();
       }
       _sessions.removeWhere((s) => s.id == id);
+      await _discardDeletedPin(id);
       if (!_disposed) notifyListeners();
       await loadSessions();
       return true;

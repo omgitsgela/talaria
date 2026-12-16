@@ -194,6 +194,23 @@ class GatewayHttp {
     }
   }
 
+  /// Read the exact listed row's fence without opening its transcript.
+  Future<int?> sidebarRevision(String id) async {
+    final path = '/api/sessions/${Uri.encodeComponent(id)}/mutation-snapshot';
+    try {
+      final res = await _client
+          .get(Uri.parse(config.httpUrl(path)), headers: _headers())
+          .timeout(const Duration(seconds: 5));
+      if (res.statusCode != 200) return null;
+      final row = _tryJson(res.body);
+      if (row?['session_id'] != id || row?['exists'] != true) return null;
+      final revision = row?['runtime_revision'];
+      return revision is int && revision >= 0 ? revision : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// Mint a single-use WS ticket on a gated gateway. Requires a valid
   /// bearer token (native OAuth) or session cookie.
   Future<String?> mintWsTicket() async {

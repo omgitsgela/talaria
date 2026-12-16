@@ -12,6 +12,8 @@ class SessionRow {
     this.lastActiveAt = 0,
     this.messageCount = 0,
     this.source = '',
+    this.pinned,
+    this.runtimeRevision,
   });
 
   final String id;
@@ -21,6 +23,8 @@ class SessionRow {
   final double lastActiveAt; // unix seconds; 0 = gateway row lacked it
   final int messageCount;
   final String source;
+  final bool? pinned; // null when the source does not report server pins
+  final int? runtimeRevision;
 
   /// What "most recent" means for this row: the gateway's last-activity
   /// stamp when the source provided one, else creation time. REST
@@ -42,16 +46,27 @@ class SessionRow {
                 : 0),
         messageCount: j['message_count'] is int ? j['message_count'] as int : 0,
         source: (j['source'] ?? '') as String,
+        pinned: j['pinned'] is bool ? j['pinned'] as bool : null,
+        runtimeRevision: j['runtime_revision'] is int
+            ? j['runtime_revision'] as int
+            : null,
       );
 
-  SessionRow copyWithTitle(String title) => SessionRow(
+  SessionRow copyWithTitle(String title) => _copy(title: title);
+
+  SessionRow copyWithSidebar({bool? pinned, int? revision}) =>
+      _copy(pinned: pinned, revision: revision);
+
+  SessionRow _copy({String? title, bool? pinned, int? revision}) => SessionRow(
         id: id,
-        title: title,
+        title: title ?? this.title,
         preview: preview,
         startedAt: startedAt,
         lastActiveAt: lastActiveAt,
         messageCount: messageCount,
         source: source,
+        pinned: pinned ?? this.pinned,
+        runtimeRevision: revision ?? runtimeRevision,
       );
 }
 

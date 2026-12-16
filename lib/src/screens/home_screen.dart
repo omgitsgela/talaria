@@ -2892,15 +2892,6 @@ class SessionsSheet extends StatefulWidget {
 class _SessionsSheetState extends State<SessionsSheet> {
   ChatStore get store => widget.store;
 
-  /// Persisted pinned-set key, scoped to the gateway host so a different
-  /// gateway keeps its own pins (same pattern as the model-picker bookmarks).
-  static const _pinsPfx = 'talaria.pins.';
-  String get _pinsKey {
-    final host =
-        Uri.tryParse(store.config.baseUrl)?.host ?? store.config.baseUrl.trim();
-    return '$_pinsPfx$host';
-  }
-
   /// Persisted "show non-human sessions" preference, scoped to the gateway
   /// host like the pin set: a different gateway keeps its own answer.
   static const _backgroundPfx = 'talaria.showBackground.';
@@ -2913,7 +2904,6 @@ class _SessionsSheetState extends State<SessionsSheet> {
   @override
   void initState() {
     super.initState();
-    _loadPins();
     _loadBackgroundPref();
     _search.addListener(_onSearch);
   }
@@ -2973,28 +2963,6 @@ class _SessionsSheetState extends State<SessionsSheet> {
     _search.removeListener(_onSearch);
     _search.dispose();
     super.dispose();
-  }
-
-  /// Hydrate the store's in-memory pinned set from prefs. Best-effort: a
-  /// missing/corrupt pref file simply yields an unpinned list.
-  Future<void> _loadPins() async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final ids = prefs.getStringList(_pinsKey) ?? const <String>[];
-      store.applyPinned(ids, clear: true);
-    } catch (_) {
-      // Leave the set empty on failure.
-    }
-  }
-
-  /// Persist the current pinned set to prefs (fire-and-forget).
-  Future<void> _savePins() async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setStringList(_pinsKey, store.pinnedIds.toList());
-    } catch (_) {
-      // In-memory set remains the source of truth.
-    }
   }
 
   @override
@@ -3268,11 +3236,14 @@ class _SessionsSheetState extends State<SessionsSheet> {
         onSelected: (v) async {
           switch (v) {
             case 'pin':
-              final nowPinned = store.togglePin(s.id);
-              await _savePins();
-              if (context.mounted) {
-                ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-                    content: Text(nowPinned ? 'Pinned to top' : 'Unpinned')));
+              final messenger = ScaffoldMessenger.of(context);
+              final nowPinned = !store.isPinned(s.id);
+              final error = await store.setPinned(s.id, nowPinned);
+              // The row can move between sections while the write is pending.
+              if (mounted && messenger.mounted) {
+                messenger.showSnackBar(SnackBar(
+                  content: Text(error ?? (nowPinned ? 'Pinned to top' : 'Unpinned')),
+                ));
               }
             case 'rename':
               final title = await _promptTitle(context, s.title);
@@ -3300,12 +3271,6 @@ class _SessionsSheetState extends State<SessionsSheet> {
               final confirmed = await _confirmDelete(context, s.title);
               if (confirmed != true) break;
               final ok = await store.deleteSession(s.id);
-              // A deleted conversation can't stay pinned; persist the cleanup
-              // so a re-open doesn't resurrect a phantom pin.
-              if (ok && store.isPinned(s.id)) {
-                store.togglePin(s.id);
-                await _savePins();
-              }
               // A delete that silently does nothing is the old bug — always
               // tell the user what happened.
               if (context.mounted) {
