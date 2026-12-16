@@ -44,6 +44,12 @@ class _ConnectionScreenState extends State<ConnectionScreen>  {
   bool _connecting = false;
   bool _nativeAvailable = false;
   bool _oauthLoading = false;
+
+  /// Round 73: the post-sign-in dial gets the same watchdog as plain Connect,
+  /// plus a cancel affordance, so a flaky network cannot strand the screen.
+  bool _signInConnecting = false;
+  Timer? _signInWatchdog;
+  int _signInDialGen = 0;
   String _oauthStatus = '';
   String _oauthError = '';
 
@@ -235,6 +241,7 @@ class _ConnectionScreenState extends State<ConnectionScreen>  {
   void dispose() {
     widget.model.removeListener(_onModelChanged);
     _flowDebounce?.cancel();
+    _signInWatchdog?.cancel();
     _url.removeListener(_onUrlChanged);
     _url.dispose();
     _token.dispose();
@@ -391,18 +398,48 @@ class _ConnectionScreenState extends State<ConnectionScreen>  {
         _oauthStatus = '';
         _oauthError = '';
         _connecting = true;
+        _signInConnecting = true;
       });
-      await widget.model.connect(resolved);
-      if (mounted) {
-        setState(() => _connecting = false);
-        if (widget.model.phase == AppPhase.connected) {
+      // Round 73: the follow-up dial can hang on a flaky network just like the
+      // plain Connect path. Same 25s watchdog: re-arm the buttons and show what
+      // the store recorded, so the screen never sits disabled for minutes. The
+      // generation guard keeps a superseded dial's late completion from
+      // clobbering a newer attempt.
+      final dialGen = ++_signInDialGen;
+      _signInWatchdog?.cancel();
+      _signInWatchdog = Timer(const Duration(seconds: 25), () {
+        if (!mounted || dialGen != _signInDialGen) return;
+        if (widget.model.phase == AppPhase.connected) return;
+        setState(() {
+          _connecting = false;
+          _signInConnecting = false;
+          _connectError = widget.model.connectError ??
+              'The gateway did not answer. Check the URL and try again.';
+        });
+      });
+      try {
+        await widget.model.connect(resolved);
+        if (mounted &&
+            dialGen == _signInDialGen &&
+            widget.model.phase == AppPhase.connected) {
           widget.onConnected?.call();
+        }
+      } finally {
+        _signInWatchdog?.cancel();
+        if (mounted && dialGen == _signInDialGen) {
+          setState(() {
+            _connecting = false;
+            _signInConnecting = false;
+          });
         }
       }
     } catch (e) {
+      _signInWatchdog?.cancel();
       if (mounted) {
         setState(() {
           _oauthLoading = false;
+          _connecting = false;
+          _signInConnecting = false;
           _oauthError = e.toString().replaceFirst('Exception: ', '');
           _oauthStatus = '';
         });
@@ -798,6 +835,27 @@ class _ConnectionScreenState extends State<ConnectionScreen>  {
                               ),
                             ),
                           ],
+                        ),
+                      ),
+                    if (_signInConnecting)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: OutlinedButton.icon(
+                          key: const ValueKey('signin_connect_cancel_button'),
+                          onPressed: () {
+                            // Supersede the in-flight dial so its late
+                            // completion cannot re-arm or clobber this screen.
+                            ++_signInDialGen;
+                            _signInWatchdog?.cancel();
+                            setState(() {
+                              _connecting = false;
+                              _signInConnecting = false;
+                              _connectError = widget.model.connectError ??
+                                  'Sign-in dial cancelled. Tap Connect to try again.';
+                            });
+                          },
+                          icon: const Icon(Icons.close),
+                          label: const Text('Cancel'),
                         ),
                       ),
                     FilledButton.icon(
