@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show WebSocketException;
 import 'dart:math';
 
 import 'package:web_socket_channel/io.dart';
+import 'package:web_socket_channel/web_socket_channel.dart';
 
 import 'config.dart';
 import 'http_service.dart';
@@ -452,10 +454,18 @@ class GatewayClient {
       } catch (e) {
         final cancellation = e is GatewayError &&
             e.message == 'connection cancelled during auth';
-        final authRejected = e is GatewayAuthError;
         _cleanupChannel();
         if (cancellation) rethrow; // already torn down; do not schedule
-        if (authRejected) {
+        // Round 73: the auth gate closes 4401 BEFORE the WS accept, and uvicorn
+        // turns that pre-accept close into an HTTP 403 handshake denial. Dart
+        // surfaces it as a WebSocketChannelException wrapping a
+        // WebSocketException carrying the HTTP status (403/401), never a close
+        // code, so the accept-then-close 4401 branch in _onDone cannot see it.
+        // Map it to the same typed auth rejection so the dial PARKS with
+        // sign-in guidance instead of endless generic backoff.
+        final GatewayAuthError? authError =
+            e is GatewayAuthError ? e : _handshakeAuthError(e);
+        if (authError != null) {
           // A credential the GATEWAY itself rejected. Re-dialing it is not a
           // transient network problem: every attempt presents a dead
           // credential to the auth gate (refresh tokens burn when they are
@@ -464,10 +474,10 @@ class GatewayClient {
           // sees "sign in required" and the only way forward is a fresh
           // sign-in. No reconnect is scheduled.
           if (gen == _generation) {
-            _authFailure = e;
+            _authFailure = authError;
             _setState(GwConnectionState.authRequired);
           }
-          rethrow;
+          throw authError;
         }
         final wrapped =
             e is GatewayError ? e : GatewayError('WebSocket connection failed: $e');
@@ -512,6 +522,30 @@ class GatewayClient {
         }
       }
     }
+  }
+
+  /// Round 73: classify a WebSocket handshake HTTP 403/401 as an auth gate
+  /// rejection. The gate closes 4401 before accept; uvicorn renders that as an
+  /// HTTP 403 handshake denial, which Dart surfaces as a
+  /// WebSocketChannelException wrapping a WebSocketException carrying the HTTP
+  /// status (never a close code). Returns null for anything else so genuine
+  /// transport failures keep their backoff path. The accept-then-close 4401
+  /// branch in _onDone still covers stacks that close AFTER accepting.
+  GatewayAuthError? _handshakeAuthError(Object e) {
+    Object? inner = e;
+    if (e is WebSocketChannelException) inner = e.inner;
+    if (inner is WebSocketException) {
+      final status = inner.httpStatusCode;
+      if (status == 403 || status == 401) {
+        return GatewayAuthError(
+          'The gateway rejected the stored sign-in '
+          '(HTTP $status at the WebSocket gate)',
+          sessionExpired: true,
+          reason: 'auth rejected at the WebSocket gate',
+        );
+      }
+    }
+    return null;
   }
 
   void _failReconnect(GatewayError e, int gen) {
