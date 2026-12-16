@@ -65,6 +65,20 @@ class ChatStore extends ChangeNotifier {
   Future<void> _refreshOAuthIfStale() async {
     final runner = _oauth;
     if (runner == null) return;
+    // Dial-path vault consultation (round 73): a cold-start snapshot can lose
+    // its bearer while the vault still holds a usable set. Adopt the vault
+    // token so the dial is not bare. Dial path only: this never overwrites a
+    // user-typed field (the connection screen hydrates that separately).
+    if (config.oauthToken.isEmpty) {
+      try {
+        final vaultSet = await runner.store.load(config.baseUrl);
+        if (vaultSet != null && vaultSet.accessToken.isNotEmpty) {
+          config.oauthToken = vaultSet.accessToken;
+        }
+      } catch (_) {
+        // Best-effort: a storage read failure leaves the dial as it was.
+      }
+    }
     if (!config.usesOAuth) return;
     NativeTokenSet? stored;
     try {
