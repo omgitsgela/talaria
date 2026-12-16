@@ -45,6 +45,17 @@ LEGACY_REPLY_FIELDS = {
     # `voice.toggle` declares `enabled`; `on` is a fallback for gateways older
     # than that rename.
     "voice.toggle": {"on"},
+    # `session.steer`/`session.redirect` declare a result of {status, text,
+    # root}, but the canonical handler itself
+    # (`gateway/session_busy_controls.py::correct()`) answers EVERY path with
+    # `execution_generation` (the generation the verdict was fenced to) and
+    # answers the no-live-agent case with `delivered: False` specifically so a
+    # client may re-admit the text. Hermes Desktop consumes the same fields
+    # (`ui-tui/src/lib/submissionCore.ts`). The declared model lags the
+    # handler; the app reads `delivered` only when present and re-admits only
+    # on an explicit False.
+    "session.steer": {"delivered", "execution_generation"},
+    "session.redirect": {"delivered", "execution_generation"},
 }
 
 
@@ -131,8 +142,8 @@ def main() -> int:
         tolerated = unknown & LEGACY_REPLY_FIELDS.get(method, set())
         unknown = unknown - tolerated
         if tolerated:
-            print(f"note: {method} reads legacy field(s) {sorted(tolerated)} "
-                  "that only the older handler returns (documented in "
+            print(f"note: {method} reads field(s) {sorted(tolerated)} "
+                  "that the declared result model omits (documented in "
                   "LEGACY_REPLY_FIELDS)")
         if unknown:
             problems.append(

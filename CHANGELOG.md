@@ -1,3 +1,59 @@
+## 1.6.3
+
+### build 80
+Five problems reported from the phone on 2026-12-15. Each was reviewed against
+the gateway source, fixed red-first, and proved by reverting it and watching
+exactly its own tests fail.
+
+- **A network change no longer signs you out.** The pre-dial token refresh
+  swallowed transport failures and then dialed with the known-expired access
+  token. The gateway answers an expired-but-refreshable token with the same
+  401 it gives a dead session, so the app deleted the whole credential set,
+  including the still-valid refresh token, and demanded a fresh sign-in. A
+  transport-failed refresh is now its own kind of failure: the dial waits for
+  the network instead of presenting a dead token, and a rejection of a
+  known-expired token no longer burns a refreshable set (`chat_store.dart`,
+  `oauth_flow.dart`).
+- **Sign-in paths now tell you what happened.** The Home "Sign in again"
+  button was fire-and-forget and its failure rendered nowhere; the
+  post-sign-in dial on the connection screen disabled every button with no
+  watchdog and no cancel. Failures now surface, the dial gets the same 25 s
+  watchdog as Connect, a concurrent second sign-in is refused, and a stale
+  "sign in again" marker no longer wipes a newer usable credential from the
+  vault. A dial with an empty saved bearer consults the vault instead of
+  dialing uncredentialed, and a gate refusal at the WebSocket handshake
+  (HTTP 403) parks with sign-in guidance instead of retrying a dead
+  credential forever.
+- **The conversation list keeps its order.** Roster fetches had no ordering
+  guard: a fetch that started first could apply last and roll the list back
+  to the pre-reply order until the app was restarted. Each pull now stamps a
+  monotonic token and discards itself when a newer pull has begun
+  (`loadSessions`).
+- **Mid-turn messages respect `/busy` again.** The canonical gateway moved
+  busy-mode routing to the client (Hermes Desktop does this), and every
+  mid-turn `prompt.submit` is FIFO-queued regardless of the global setting.
+  Talaria now reads the session's busy mode and routes mid-turn text through
+  `session.steer` / `session.redirect` with the generation fence, re-admits
+  safely when the control is refused, and leaves legacy gateways and
+  attachment sends exactly as they were.
+- **A steering message is visible.** An accepted steer now shows in a small
+  strip above the queue ("Steering the running turn") until the turn
+  boundary clears it, the same way waiting prompts show. The gateway keeps
+  no pending row for a steer and no client can cancel one, so the strip is
+  display-only.
+- **Cleared goals and dismissed background work leave the screen.** The app
+  ignored `session.control.update`, the authoritative channel where a
+  cleared goal arrives as `goal: null`, and it ignored process completion
+  pushes; its poll stopped once rows settled while the host prunes finished
+  processes silently. The goal bar and Side work rows now follow the host's
+  verdicts, with one bounded 60 s reconcile for settled rows. A sparse or
+  failed answer still keeps the rows it had, and a finished goal stays until
+  you dismiss it.
+
+877 tests (+37: 4 roster, 8 activity, 17 busy/steer, 8 auth), analyze at the
+24-issue baseline with no new warnings or errors. The exact interleavings are
+proved in tests; device behavior is pending your install.
+
 ## 1.6.2
 
 ### build 79
