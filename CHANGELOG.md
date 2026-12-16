@@ -1,3 +1,32 @@
+## 1.7.0
+
+### build 82
+Two features, both about how the session list mirrors the gateway.
+
+- **Pins are now shared, not per-device.** Pinning a conversation writes to
+  the gateway itself, and pins or unpins made in Hermes Desktop now show up
+  in Talaria. The write goes through the gateway's revision-fenced
+  mutation, so if another client moved that row first, the app refreshes
+  and tells you instead of silently overwriting them. The first time you
+  connect to a pin-capable gateway, pins you had set in the app are
+  uploaded once; after that the server is the truth for both devices. Old
+  sidecar gateways without pin support keep the old local behavior. Pinned
+  conversations still lead both list views.
+
+- **The dot beside each conversation title speaks the desktop's language
+  now.** Pulsing accent: a turn is running. Filled amber: it is waiting for
+  your input. Hollow ring: its delegated children or background processes
+  are still working, even though its own turn has ended. Solid emerald:
+  there is activity you have not opened yet. Small faint dot: idle.
+  Conversations you never opened get real dots too: the app asks the
+  gateway's own feeds for live turn state and background work. A dot is
+  never guessed from timestamps; where the gateway gives no evidence,
+  nothing is drawn.
+
+906 tests (+21: pin fence, receipts, rollback, one-time migration, roster
+status joins, staleness rejection, precedence), analyze at the 24-issue
+baseline, both contract guards clean. Device behavior awaits your install.
+
 ## 1.6.4
 
 ### build 81
