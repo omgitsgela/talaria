@@ -36,6 +36,12 @@ class OAuthTokenStore {
   /// even when the save lands WHILE the delete is mid-flight.
   int _revision = 0;
 
+  /// The current save revision. A long-running refresh captures this BEFORE
+  /// its POST and re-checks it before persisting, so a stale rotation can
+  /// never overwrite a credential a newer sign-in saved while it was in flight
+  /// (round 73, F8).
+  int get revision => _revision;
+
   String _keyFor(String baseUrl) {
     final uri = Uri.parse(baseUrl);
     var path = uri.path.replaceAll(RegExp(r'/+$'), '');
@@ -271,6 +277,24 @@ class OAuthFlowRunner {
   static const _cancelledMessage =
       'Sign-in cancelled. Tap Sign in to try again.';
 
+  /// True while an interactive sign-in is in flight (the loopback listener or
+  /// its cancel token is live). The Home sheet uses this to refuse a second
+  /// concurrent flow instead of stacking browsers.
+  bool get isSigningIn => _activeServer != null || _activeCancel != null;
+
+  /// Round 73 (F8): generation of the pre-connect refresh flow. Bumped when the
+  /// owning store disposes/orphans its dial, so an in-flight refresh knows its
+  /// answer is no longer wanted. Reuses the round-57 cancel semantics: the
+  /// refresh checks this generation BEFORE persisting, so a stale answer cannot
+  /// overwrite a credential saved after it started.
+  int _refreshGeneration = 0;
+
+  /// Mark any in-flight pre-connect refresh orphaned (store dispose /
+  /// _stopAndOrphan). A refresh that started before this call skips its save.
+  void orphanRefreshes() {
+    _refreshGeneration++;
+  }
+
   /// Tear down an in-flight [signIn]: the waiter fails with "Sign-in
   /// cancelled" and the loopback listener closes, so the user regains the
   /// buttons immediately instead of staring at "Opening browser…" for two
@@ -440,6 +464,12 @@ class OAuthFlowRunner {
     Map<String, String> headers = const {},
   }) async {
     if (set.refreshToken.isEmpty) return null;
+    // Round 73 (F8): capture the vault revision and the flow generation BEFORE
+    // the POST. A slow refresh (<=20s) can outlive a dispose or a fresh
+    // sign-in; its answer must never overwrite a credential saved after it
+    // started.
+    final revAtStart = store.revision;
+    final genAtStart = _refreshGeneration;
     onStatus?.call('Refreshing session…');
     final http.Response res;
     try {
@@ -463,8 +493,10 @@ class OAuthFlowRunner {
       // credential is dead. The old code let this crash out of resolveToken
       // so an unreachable refresh endpoint prevented the interactive
       // fallback. Treat it like "refresh did not produce tokens" and let the
-      // caller fall through to a browser sign-in.
-      throw const OAuthException(
+      // caller fall through to a browser sign-in. The typed transport subtype
+      // lets the pre-dial refresh tell a network switch apart from a dead
+      // credential (round 73).
+      throw const OAuthTransportException(
           'Could not reach the gateway to refresh the session');
     }
     if (res.statusCode == 401) {
@@ -496,6 +528,12 @@ class OAuthFlowRunner {
       throw const OAuthException('Malformed refresh response');
     }
     final refreshed = NativeOAuthService.parseTokenResponse(parsed);
+    // Orphan guard: the owning store disposed/orphaned this flow while the POST
+    // was in flight. The answer is no longer wanted; do not persist it.
+    if (_refreshGeneration != genAtStart) return null;
+    // Revision guard: a newer credential was saved while this refresh was in
+    // flight (e.g. a fresh sign-in). A stale rotation must not clobber it.
+    if (store.revision != revAtStart) return null;
     await store.save(baseUrl, refreshed);
     return refreshed;
   }

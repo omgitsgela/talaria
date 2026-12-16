@@ -44,12 +44,23 @@ class _ConnectionScreenState extends State<ConnectionScreen>  {
   bool _connecting = false;
   bool _nativeAvailable = false;
   bool _oauthLoading = false;
+
+  /// Round 73: the post-sign-in dial gets the same watchdog as plain Connect,
+  /// plus a cancel affordance, so a flaky network cannot strand the screen.
+  bool _signInConnecting = false;
+  Timer? _signInWatchdog;
+  int _signInDialGen = 0;
   String _oauthStatus = '';
   String _oauthError = '';
 
   /// Recorded reason a sign-in is needed, e.g. after a gateway restart ended
   /// the previous session. Empty when nothing is recorded.
   String _reauthReason = '';
+
+  /// Round 73: a recorded rejection may be stale evidence about an OLDER
+  /// credential. When the vault now holds a usable set, the screen offers a
+  /// refresh instead of the ended-session banner and keeps the field hydrated.
+  bool _reauthRefreshable = false;
 
   /// The connect screen is RETAINED across a failed Connect (AppModel keeps
   /// the phase at noConnection with the same screen mounted). Without a model
@@ -165,6 +176,8 @@ class _ConnectionScreenState extends State<ConnectionScreen>  {
         _oauthLoading = false;
         _oauthStatus = '';
         _authToken = false;
+        // A genuine rejection supersedes the optimistic refresh note.
+        _reauthRefreshable = false;
       }
     });
   }
@@ -184,14 +197,35 @@ class _ConnectionScreenState extends State<ConnectionScreen>  {
       return;
     }
     if (!mounted || reason == null || reason.isEmpty) return;
-    // Promote to a non-nullable local: a variable captured by the closure
-    // below is not promoted by the null check.
+    // Round 73: the marker records a rejection of an OLDER credential. If the
+    // vault now holds a usable set (a refreshable set, or a fresh token newer
+    // than the rejected one), keep it in the field and offer a refresh instead
+    // of wiping it and forcing a browser sign-in that would delete it. Only a
+    // truly empty/unusable vault falls back to the ended-session banner.
+    NativeTokenSet? vault;
+    try {
+      vault = await _oauthStore.load(c.baseUrl);
+    } catch (_) {
+      vault = null;
+    }
+    if (!mounted) return;
     final why = reason;
+    final usable = vault != null &&
+        vault.accessToken.isNotEmpty &&
+        (vault.refreshToken.isNotEmpty ||
+            (vault.accessToken != c.oauthToken && !vault.isExpired));
     setState(() {
-      _reauthReason = why;
       _authToken = false;
-      // Never show an ended session's token as if it were usable.
-      _bearer.clear();
+      if (usable) {
+        _reauthReason = '';
+        _reauthRefreshable = true;
+        _bearer.text = vault!.accessToken;
+      } else {
+        _reauthRefreshable = false;
+        _reauthReason = why;
+        // Never show an ended session's token as if it were usable.
+        _bearer.clear();
+      }
     });
   }
 
@@ -207,6 +241,7 @@ class _ConnectionScreenState extends State<ConnectionScreen>  {
   void dispose() {
     widget.model.removeListener(_onModelChanged);
     _flowDebounce?.cancel();
+    _signInWatchdog?.cancel();
     _url.removeListener(_onUrlChanged);
     _url.dispose();
     _token.dispose();
@@ -363,18 +398,48 @@ class _ConnectionScreenState extends State<ConnectionScreen>  {
         _oauthStatus = '';
         _oauthError = '';
         _connecting = true;
+        _signInConnecting = true;
       });
-      await widget.model.connect(resolved);
-      if (mounted) {
-        setState(() => _connecting = false);
-        if (widget.model.phase == AppPhase.connected) {
+      // Round 73: the follow-up dial can hang on a flaky network just like the
+      // plain Connect path. Same 25s watchdog: re-arm the buttons and show what
+      // the store recorded, so the screen never sits disabled for minutes. The
+      // generation guard keeps a superseded dial's late completion from
+      // clobbering a newer attempt.
+      final dialGen = ++_signInDialGen;
+      _signInWatchdog?.cancel();
+      _signInWatchdog = Timer(const Duration(seconds: 25), () {
+        if (!mounted || dialGen != _signInDialGen) return;
+        if (widget.model.phase == AppPhase.connected) return;
+        setState(() {
+          _connecting = false;
+          _signInConnecting = false;
+          _connectError = widget.model.connectError ??
+              'The gateway did not answer. Check the URL and try again.';
+        });
+      });
+      try {
+        await widget.model.connect(resolved);
+        if (mounted &&
+            dialGen == _signInDialGen &&
+            widget.model.phase == AppPhase.connected) {
           widget.onConnected?.call();
+        }
+      } finally {
+        _signInWatchdog?.cancel();
+        if (mounted && dialGen == _signInDialGen) {
+          setState(() {
+            _connecting = false;
+            _signInConnecting = false;
+          });
         }
       }
     } catch (e) {
+      _signInWatchdog?.cancel();
       if (mounted) {
         setState(() {
           _oauthLoading = false;
+          _connecting = false;
+          _signInConnecting = false;
           _oauthError = e.toString().replaceFirst('Exception: ', '');
           _oauthStatus = '';
         });
@@ -613,7 +678,38 @@ class _ConnectionScreenState extends State<ConnectionScreen>  {
                           ),
                         const SizedBox(height: 14),
                       ],
-                      if (_reauthReason.isNotEmpty || _authRejected)
+                      if (_reauthRefreshable)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 12),
+                          child: Container(
+                            key: const ValueKey('reauth_refresh_note'),
+                            padding: const EdgeInsets.all(10),
+                            decoration: BoxDecoration(
+                              color: theme.colorScheme.primaryContainer
+                                  .withValues(alpha: 0.35),
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(
+                                  color: theme.colorScheme.primary
+                                      .withValues(alpha: 0.5)),
+                            ),
+                            child: Row(
+                              children: [
+                                Icon(Icons.refresh,
+                                    size: 18,
+                                    color: theme.colorScheme.primary),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                      'Your saved sign-in can be refreshed. '
+                                      'Tap Connect to reconnect.',
+                                      style: theme.textTheme.bodySmall),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      if (!_reauthRefreshable &&
+                          (_reauthReason.isNotEmpty || _authRejected))
                         Padding(
                           padding: const EdgeInsets.only(bottom: 12),
                           child: Container(
@@ -739,6 +835,27 @@ class _ConnectionScreenState extends State<ConnectionScreen>  {
                               ),
                             ),
                           ],
+                        ),
+                      ),
+                    if (_signInConnecting)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: OutlinedButton.icon(
+                          key: const ValueKey('signin_connect_cancel_button'),
+                          onPressed: () {
+                            // Supersede the in-flight dial so its late
+                            // completion cannot re-arm or clobber this screen.
+                            ++_signInDialGen;
+                            _signInWatchdog?.cancel();
+                            setState(() {
+                              _connecting = false;
+                              _signInConnecting = false;
+                              _connectError = widget.model.connectError ??
+                                  'Sign-in dial cancelled. Tap Connect to try again.';
+                            });
+                          },
+                          icon: const Icon(Icons.close),
+                          label: const Text('Cancel'),
                         ),
                       ),
                     FilledButton.icon(

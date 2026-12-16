@@ -1745,7 +1745,7 @@ class _ChatAppbar extends StatelessWidget {
                   if (reauth)
                     FilledButton.icon(
                       key: const ValueKey('home_sign_in_again'),
-                      onPressed: () {
+                      onPressed: () async {
                         Navigator.of(sheetContext).pop();
                         final app = AppScope.maybeOf(context);
                         if (app == null) {
@@ -1754,7 +1754,28 @@ class _ChatAppbar extends StatelessWidget {
                           store.connect();
                           return;
                         }
-                        unawaited(app.reauthSignIn());
+                        // Round 73: refuse a second concurrent flow instead of
+                        // stacking browsers when one is already in flight.
+                        if (app.isSigningIn) {
+                          if (context.mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(
+                                  content: Text('Sign-in already in progress')),
+                            );
+                          }
+                          return;
+                        }
+                        // Round 73: await the reauth and surface a failure
+                        // instead of fire-and-forget silence. The store's
+                        // connectError carries the user-facing wording.
+                        final ok = await app.reauthSignIn();
+                        if (!ok && context.mounted) {
+                          final msg = store.connectError ??
+                              'Sign-in failed. Tap Sign in again to retry.';
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(content: Text(msg)),
+                          );
+                        }
                       },
                       icon: const Icon(Icons.login),
                       label: const Text('Sign in again'),

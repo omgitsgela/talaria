@@ -199,3 +199,11 @@ class OAuthException implements Exception {
   @override
   String toString() => 'OAuthException: $message';
 }
+
+/// A refresh/sign-in failure at the TRANSPORT layer (timeout, DNS, socket),
+/// as opposed to an auth rejection. Subtypes [OAuthException] so existing
+/// `on OAuthException` fallbacks still catch it, but callers that must tell a
+/// network switch apart from a dead credential can match this type.
+class OAuthTransportException extends OAuthException {
+  const OAuthTransportException(super.message);
+}
