@@ -141,6 +141,44 @@ void main() {
     expect(client.presented, 'vault-at',
         reason: 'the dial must present the vault token, not a bare dial');
   });
+
+  // T7 (fix 7): the auth gate closes 4401 BEFORE the WS accept, which uvicorn
+  // renders as an HTTP 403 handshake denial. Dart surfaces that as a
+  // WebSocketChannelException wrapping a WebSocketException(status 403), never
+  // a close code, so the accept-then-close 4401 branch in _onDone cannot see
+  // it. The dial must PARK with sign-in guidance, not fall into endless
+  // generic backoff.
+  test('a 403 WS handshake parks with sign-in guidance, not endless backoff',
+      () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    server.listen((r) async {
+      if (r.headers.value('upgrade')?.toLowerCase() != 'websocket') {
+        r.response.statusCode = 404;
+        await r.response.close();
+        return;
+      }
+      // Reject the upgrade exactly like uvicorn turning the pre-accept 4401
+      // gate close into an HTTP 403 handshake denial.
+      r.response.statusCode = 403;
+      await r.response.close();
+    });
+    final cfg = GatewayConfig(url: 'http://127.0.0.1:${server.port}');
+    final store = ChatStore(
+        config: cfg, client: GatewayClient(cfg, autoReconnect: false));
+    addTearDown(() async {
+      store.dispose();
+      await server.close(force: true);
+    });
+
+    await expectLater(store.connect(), throwsA(isA<GatewayAuthError>()));
+    expect(store.client.state, GwConnectionState.authRequired,
+        reason: 'a gate 403 must park, not fall into generic backoff');
+    // Let the state stream reach the store before reading its parked flag.
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(store.needsReauth, isTrue,
+        reason: 'the store must surface sign-in guidance for a gate rejection');
+    expect(store.reauthExplanation, isNotEmpty);
+  });
 }
 
 /// A dial seam that runs the store's pre-connect hook, records the bearer the
