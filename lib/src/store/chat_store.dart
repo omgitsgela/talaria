@@ -7995,6 +7995,9 @@ class ChatStore extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    // Round 73 (F8): orphan any in-flight pre-connect refresh so a slow answer
+    // arriving after teardown cannot overwrite a credential saved later.
+    _oauth?.orphanRefreshes();
     _eventSub?.cancel();
     _requestSub?.cancel();
     _sessRefreshTimer?.cancel();
