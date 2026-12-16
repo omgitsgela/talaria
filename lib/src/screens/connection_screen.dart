@@ -51,6 +51,11 @@ class _ConnectionScreenState extends State<ConnectionScreen>  {
   /// the previous session. Empty when nothing is recorded.
   String _reauthReason = '';
 
+  /// Round 73: a recorded rejection may be stale evidence about an OLDER
+  /// credential. When the vault now holds a usable set, the screen offers a
+  /// refresh instead of the ended-session banner and keeps the field hydrated.
+  bool _reauthRefreshable = false;
+
   /// The connect screen is RETAINED across a failed Connect (AppModel keeps
   /// the phase at noConnection with the same screen mounted). Without a model
   /// listener the failure landed invisibly: the buttons re-armed but nothing
@@ -165,6 +170,8 @@ class _ConnectionScreenState extends State<ConnectionScreen>  {
         _oauthLoading = false;
         _oauthStatus = '';
         _authToken = false;
+        // A genuine rejection supersedes the optimistic refresh note.
+        _reauthRefreshable = false;
       }
     });
   }
@@ -184,14 +191,35 @@ class _ConnectionScreenState extends State<ConnectionScreen>  {
       return;
     }
     if (!mounted || reason == null || reason.isEmpty) return;
-    // Promote to a non-nullable local: a variable captured by the closure
-    // below is not promoted by the null check.
+    // Round 73: the marker records a rejection of an OLDER credential. If the
+    // vault now holds a usable set (a refreshable set, or a fresh token newer
+    // than the rejected one), keep it in the field and offer a refresh instead
+    // of wiping it and forcing a browser sign-in that would delete it. Only a
+    // truly empty/unusable vault falls back to the ended-session banner.
+    NativeTokenSet? vault;
+    try {
+      vault = await _oauthStore.load(c.baseUrl);
+    } catch (_) {
+      vault = null;
+    }
+    if (!mounted) return;
     final why = reason;
+    final usable = vault != null &&
+        vault.accessToken.isNotEmpty &&
+        (vault.refreshToken.isNotEmpty ||
+            (vault.accessToken != c.oauthToken && !vault.isExpired));
     setState(() {
-      _reauthReason = why;
       _authToken = false;
-      // Never show an ended session's token as if it were usable.
-      _bearer.clear();
+      if (usable) {
+        _reauthReason = '';
+        _reauthRefreshable = true;
+        _bearer.text = vault!.accessToken;
+      } else {
+        _reauthRefreshable = false;
+        _reauthReason = why;
+        // Never show an ended session's token as if it were usable.
+        _bearer.clear();
+      }
     });
   }
 
@@ -613,7 +641,38 @@ class _ConnectionScreenState extends State<ConnectionScreen>  {
                           ),
                         const SizedBox(height: 14),
                       ],
-                      if (_reauthReason.isNotEmpty || _authRejected)
+                      if (_reauthRefreshable)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 12),
+                          child: Container(
+                            key: const ValueKey('reauth_refresh_note'),
+                            padding: const EdgeInsets.all(10),
+                            decoration: BoxDecoration(
+                              color: theme.colorScheme.primaryContainer
+                                  .withValues(alpha: 0.35),
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(
+                                  color: theme.colorScheme.primary
+                                      .withValues(alpha: 0.5)),
+                            ),
+                            child: Row(
+                              children: [
+                                Icon(Icons.refresh,
+                                    size: 18,
+                                    color: theme.colorScheme.primary),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                      'Your saved sign-in can be refreshed. '
+                                      'Tap Connect to reconnect.',
+                                      style: theme.textTheme.bodySmall),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      if (!_reauthRefreshable &&
+                          (_reauthReason.isNotEmpty || _authRejected))
                         Padding(
                           padding: const EdgeInsets.only(bottom: 12),
                           child: Container(
