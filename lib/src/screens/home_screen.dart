@@ -535,6 +535,7 @@ class _HomeScreenState extends State<HomeScreen> {
       }
       e.visitChildElements(visit);
     }
+
     visit(context as Element);
     return out;
   }
@@ -1696,9 +1697,7 @@ class _ChatAppbar extends StatelessWidget {
                       Icon(
                         connected
                             ? Icons.check_circle
-                            : (reauth
-                                ? Icons.lock_reset
-                                : Icons.error_outline),
+                            : (reauth ? Icons.lock_reset : Icons.error_outline),
                         color: connected ? cs.primary : cs.error,
                         size: 20,
                       ),
@@ -2460,8 +2459,7 @@ class _ComposerState extends State<_Composer> {
       // attach looked like nothing happened.
       final why = store.attachError ?? 'Could not attach $name.';
       store.clearAttachError();
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text(why)));
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(why)));
       return;
     }
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
@@ -2593,8 +2591,10 @@ class _ComposerState extends State<_Composer> {
                           tooltip: store.voiceOn
                               ? 'Voice off'
                               : 'Voice (push-to-talk)',
-                          icon: Icon(store.voiceOn ? Icons.mic : Icons.mic_none),
-                          color: store.voiceOn ? theme.colorScheme.primary : null,
+                          icon:
+                              Icon(store.voiceOn ? Icons.mic : Icons.mic_none),
+                          color:
+                              store.voiceOn ? theme.colorScheme.primary : null,
                           onPressed: _toggleVoice,
                         ),
                         IconButton(
@@ -2838,8 +2838,12 @@ class _SessionDot extends StatelessWidget {
       'unread' => ('Unread', const Color(0xFF10B981), true, 9.0),
       'idle' => ('Idle', cs.outlineVariant, true, 5.0),
       // The lost-admission ring reports a real paused FIFO, not turn silence.
-      'stalled' =>
-        ('Paused: a turn was lost', const Color(0xFFE0A800), false, 9.0),
+      'stalled' => (
+          'Paused: a turn was lost',
+          const Color(0xFFE0A800),
+          false,
+          9.0
+        ),
       _ => (null, Colors.transparent, false, 0.0),
     };
     return SizedBox.square(
@@ -2893,6 +2897,7 @@ class _SessionsSheetState extends State<SessionsSheet> {
   void initState() {
     super.initState();
     _loadBackgroundPref();
+    store.hydrateLocalPins();
     _search.addListener(_onSearch);
   }
 
@@ -3160,8 +3165,7 @@ class _SessionsSheetState extends State<SessionsSheet> {
           if (badge != null) _SourceBadge(label: badge),
         ],
       ),
-      subtitle: Text(
-          s.preview.isEmpty ? _ts(s.effectiveActivity) : s.preview,
+      subtitle: Text(s.preview.isEmpty ? _ts(s.effectiveActivity) : s.preview,
           overflow: TextOverflow.ellipsis, style: theme.textTheme.bodySmall),
       trailing: PopupMenuButton<String>(
         itemBuilder: (context) => [
@@ -3223,7 +3227,8 @@ class _SessionsSheetState extends State<SessionsSheet> {
               // The row can move between sections while the write is pending.
               if (mounted && messenger.mounted) {
                 messenger.showSnackBar(SnackBar(
-                  content: Text(error ?? (nowPinned ? 'Pinned to top' : 'Unpinned')),
+                  content:
+                      Text(error ?? (nowPinned ? 'Pinned to top' : 'Unpinned')),
                 ));
               }
             case 'rename':

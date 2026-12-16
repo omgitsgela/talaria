@@ -330,7 +330,9 @@ class ChatStore extends ChangeNotifier {
 
   /// The user's own messages waiting behind that lost turn.
   int get queuedBehindLostTurn =>
-      (_serverPending ?? const <ServerPendingAdmission>[]).where((r) => r.queued).length;
+      (_serverPending ?? const <ServerPendingAdmission>[])
+          .where((r) => r.queued)
+          .length;
 
   bool get discardingLostAdmission => _retiringAdmission;
 
@@ -338,7 +340,8 @@ class ChatStore extends ChangeNotifier {
   /// running (`started`). That outranks the pause for the working indicator: a
   /// lost row can still be on the list while a NEW turn runs behind it.
   bool get _pendingShowsLiveTurn =>
-      (_serverPending ?? const <ServerPendingAdmission>[]).any((r) => r.started);
+      (_serverPending ?? const <ServerPendingAdmission>[])
+          .any((r) => r.started);
 
   /// The one condition under which this conversation may be called stalled.
   ///
@@ -554,7 +557,8 @@ class ChatStore extends ChangeNotifier {
     }
     // One identity per logical write: an exact retry replays the committed
     // receipt instead of applying the operation twice.
-    final requestId = 'm${DateTime.now().microsecondsSinceEpoch}-${++_mutateSeq}';
+    final requestId =
+        'm${DateTime.now().microsecondsSinceEpoch}-${++_mutateSeq}';
     // Read the generation INSIDE the builder: the stale-fence retry resumes
     // first, and a captured value would resend the fence that just failed.
     Map<String, dynamic> params() {
@@ -592,7 +596,8 @@ class ChatStore extends ChangeNotifier {
       return res;
     } on GatewayError catch (e) {
       final reason = _refusalReason(e);
-      final stale = reason == 'revision_conflict' || reason == 'stale_generation';
+      final stale =
+          reason == 'revision_conflict' || reason == 'stale_generation';
       final stored = _activeStoredSessionId;
       if (retryStale &&
           stale &&
@@ -662,6 +667,7 @@ class ChatStore extends ChangeNotifier {
       _notify();
     }
   }
+
   bool _creatingSession = false;
   bool get creatingSession => _creatingSession;
 
@@ -723,7 +729,8 @@ class ChatStore extends ChangeNotifier {
     };
     final live = keys.map((key) => _sessionDotStates[key]).toSet();
     if (live.contains('needs-input') ||
-        (open && (_pendingRequest != null || _pendingValueRequests.isNotEmpty))) {
+        (open &&
+            (_pendingRequest != null || _pendingValueRequests.isNotEmpty))) {
       return 'needs-input';
     }
     final streamingHint = _streaming && _lastGatewayStatus != 'starting';
@@ -748,7 +755,8 @@ class ChatStore extends ChangeNotifier {
     // bug unreadable on the phone.
     if (_pausedWithNothingLive) return 'stalled';
     if (_streaming) return 'working';
-    if (_activeSessionId != null && _activeStoredSessionId == null) return 'draft';
+    if (_activeSessionId != null && _activeStoredSessionId == null)
+      return 'draft';
     switch (_lastGatewayStatus) {
       case 'waiting':
         return 'needs-input';
@@ -817,8 +825,8 @@ class ChatStore extends ChangeNotifier {
     _snackedText[notice.key] = notice.text;
     // Internal state only (the roster delete path reads it). A prompt the user
     // still owes an answer outranks an informational line.
-    final parked = _pendingRequest != null &&
-        _statusLine == 'Waiting for your input…';
+    final parked =
+        _pendingRequest != null && _statusLine == 'Waiting for your input…';
     if (!parked) {
       _statusLine = notice.text;
       _noticeOnScreenKey = notice.key;
@@ -976,14 +984,12 @@ class ChatStore extends ChangeNotifier {
   /// gateway that does not expose the method simply yields an empty meter.
   Future<ContextBreakdown> loadContextBreakdown() async {
     final sid = _activeSessionId;
-    if (sid == null ||
-        sid.isEmpty ||
-        _client.state != GwConnectionState.open) {
+    if (sid == null || sid.isEmpty || _client.state != GwConnectionState.open) {
       return _breakdown ?? ContextBreakdown.empty;
     }
     try {
-      final raw =
-          await _client.request('session.context_breakdown', {'session_id': sid});
+      final raw = await _client
+          .request('session.context_breakdown', {'session_id': sid});
       if (_disposed || _activeSessionId != sid) {
         return _breakdown ?? ContextBreakdown.empty;
       }
@@ -1215,7 +1221,8 @@ class ChatStore extends ChangeNotifier {
         {
           final task = (p['task_id'] ?? '').toString();
           if (task.isEmpty) return;
-          final entry = _background.putIfAbsent('side-$task',
+          final entry = _background.putIfAbsent(
+              'side-$task',
               () => BackgroundActivity(
                   id: 'side-$task',
                   kind: ev.type == 'btw.complete' ? 'btw' : 'background'));
@@ -1243,9 +1250,12 @@ class ChatStore extends ChangeNotifier {
         {
           final pid = (p['process_id'] ?? '').toString();
           if (pid.isEmpty) return;
-          final entry = _background.putIfAbsent('proc-$pid',
+          final entry = _background.putIfAbsent(
+              'proc-$pid',
               () => BackgroundActivity(
-                  id: 'proc-$pid', kind: 'process', label: 'Background process'));
+                  id: 'proc-$pid',
+                  kind: 'process',
+                  label: 'Background process'));
           final chunk = (p['chunk'] ?? '').toString();
           if (chunk.trim().isNotEmpty) {
             // Keep the tail: this is a liveness line, not a log viewer.
@@ -1457,12 +1467,14 @@ class ChatStore extends ChangeNotifier {
       return 'process.list not answered yet';
     }
     final more = _processOverflow > 0 ? ' (+$_processOverflow not shown)' : '';
-    final failed =
-        _processListFailures > 0 ? ' $_processListFailures earlier failure(s)' : '';
+    final failed = _processListFailures > 0
+        ? ' $_processListFailures earlier failure(s)'
+        : '';
     // The read count is the part that says this app asked. A line that only
     // counts rows could be produced by an event alone, which is exactly the
     // 1.5.8 state that looked healthy while the host was never consulted.
-    final reads = _processPollCount == 1 ? '1 read' : '$_processPollCount reads';
+    final reads =
+        _processPollCount == 1 ? '1 read' : '$_processPollCount reads';
     return '${_processHostRunning ?? 0} running of $_processHostTotal '
         'listed after $reads$more$failed';
   }
@@ -1782,16 +1794,19 @@ class ChatStore extends ChangeNotifier {
   /// Reports the READ count, not only the row count: a panel with rows cannot
   /// distinguish "the host has none" from "this app never asked".
   String get subagentsDiagnostics {
-    if (_subagentListUnsupported) return 'subagent.list unsupported by the host';
+    if (_subagentListUnsupported)
+      return 'subagent.list unsupported by the host';
     if (_subagentHostTotal == null) {
       if (_subagentListFailures > 0) {
         return 'subagent.list unanswered ($_subagentListFailures read failure(s))';
       }
       return 'subagent.list not answered yet';
     }
-    final more = _subagentOverflow > 0 ? ' (+$_subagentOverflow not shown)' : '';
-    final failed =
-        _subagentListFailures > 0 ? ' $_subagentListFailures earlier failure(s)' : '';
+    final more =
+        _subagentOverflow > 0 ? ' (+$_subagentOverflow not shown)' : '';
+    final failed = _subagentListFailures > 0
+        ? ' $_subagentListFailures earlier failure(s)'
+        : '';
     final reads =
         _subagentReadCount == 1 ? '1 read' : '$_subagentReadCount reads';
     return '${_subagentHostRunning ?? 0} running of $_subagentHostTotal '
@@ -1811,8 +1826,7 @@ class ChatStore extends ChangeNotifier {
   /// The Settings "live work on screen" line, as content the store can be
   /// tested on: live-of-total for each kind, so a remembered row is never
   /// mistaken for work happening now.
-  String get liveWorkDiagnostics =>
-      '$todosSettled/${todos.length} tasks, '
+  String get liveWorkDiagnostics => '$todosSettled/${todos.length} tasks, '
       '$liveSubagentCount of ${_subagents.length} delegated live, '
       '$liveBackgroundCount of ${_background.length} side live';
 
@@ -1877,7 +1891,8 @@ class ChatStore extends ChangeNotifier {
     _subagentAppliedSeq = seq;
     _subagentListFailures = 0;
     _subagentReadCount++;
-    _applySubagentRows(res['subagents'], res['delegations'], readBegan: readBegan);
+    _applySubagentRows(res['subagents'], res['delegations'],
+        readBegan: readBegan);
   }
 
   /// Fold the host's roster into the panel.
@@ -1993,9 +2008,8 @@ class ChatStore extends ChangeNotifier {
     for (final row in value.whereType<Map>()) {
       final delegation = (row['delegation_id'] ?? '').toString();
       if (delegation.isEmpty) continue;
-      final index = row['task_index'] is num
-          ? (row['task_index'] as num).toInt()
-          : 0;
+      final index =
+          row['task_index'] is num ? (row['task_index'] as num).toInt() : 0;
       final id = '$delegation-$index';
       if (_subagents.containsKey(id)) continue;
       if (kept >= budget) {
@@ -2018,7 +2032,8 @@ class ChatStore extends ChangeNotifier {
       entry.goal = (row['goal'] ?? '').toString().trim();
       final error = (row['error'] ?? '').toString().trim();
       // The durable row says which task failed; the panel says why.
-      entry.summary = error.isEmpty ? 'failed without a reported reason' : error;
+      entry.summary =
+          error.isEmpty ? 'failed without a reported reason' : error;
       entry.outcomeKnown = true;
       _subagents[id] = entry;
     }
@@ -2353,8 +2368,8 @@ class ChatStore extends ChangeNotifier {
   Future<void> _doRefreshGoal(String sid) async {
     final seq = ++_goalReadSeq;
     try {
-      final res = await _client.request('slash.exec',
-          {'session_id': sid, 'command': 'goal status'});
+      final res = await _client
+          .request('slash.exec', {'session_id': sid, 'command': 'goal status'});
       // Stale after a switch, or superseded by a newer authoritative verdict
       // (a session.control.update event or a later read) while in flight.
       if (_disposed || sid != _activeSessionId || seq < _goalAppliedSeq) return;
@@ -2418,7 +2433,10 @@ class ChatStore extends ChangeNotifier {
       detail = '${used.toInt()}/${max.toInt()} turns';
     }
     final next = GoalStatus(
-        status: status, title: title, detail: detail, updatedAt: DateTime.now());
+        status: status,
+        title: title,
+        detail: detail,
+        updatedAt: DateTime.now());
     final cur = _activeGoal;
     if (cur == null ||
         cur.title != next.title ||
@@ -2555,6 +2573,14 @@ class ChatStore extends ChangeNotifier {
         }
       }();
 
+  /// Hydrate the host-keyed local pin set for the picker. Local mode only;
+  /// server pins arrive with the roster. The sheet fires this on open, the
+  /// same place the local set has always been read, so a plain roster refresh
+  /// never waits on preference storage.
+  Future<void> hydrateLocalPins() async {
+    if (!_serverPins) await _loadLocalPins();
+  }
+
   Future<void> _saveLocalPins() async {
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -2610,8 +2636,11 @@ class ChatStore extends ChangeNotifier {
     if (_disposed) throw GatewayError('Conversation roster is closed');
     var fence = known ?? 0;
     Future<Map<String, dynamic>> send() => _mutate(
-          'sidebar', {'pinned': pinned},
-          sessionId: id, expectedRevision: fence, retryStale: false,
+          'sidebar',
+          {'pinned': pinned},
+          sessionId: id,
+          expectedRevision: fence,
+          retryStale: false,
         );
     Map<String, dynamic> receipt;
     try {
@@ -2639,7 +2668,8 @@ class ChatStore extends ChangeNotifier {
     if (receipt['session_id'] != id ||
         receipt['operation'] != 'sidebar' ||
         receipt['pinned'] != pinned ||
-        committed is! int || committed < fence) {
+        committed is! int ||
+        committed < fence) {
       throw GatewayError('Gateway returned a mismatched sidebar receipt');
     }
     if (_disposed) return;
@@ -2664,8 +2694,8 @@ class ChatStore extends ChangeNotifier {
     var wrote = false;
     try {
       final prefs = await SharedPreferences.getInstance();
-      final ids = prefs.getStringList(_pinsKey)
-          ?.where((id) => id.isNotEmpty).toSet();
+      final ids =
+          prefs.getStringList(_pinsKey)?.where((id) => id.isNotEmpty).toSet();
       final alreadyMigrated = prefs.getBool(_pinsMigratedKey) == true;
       // Do not repeat attempted writes in this store if saving the marker fails.
       _pinMigrationChecked = true;
@@ -2681,7 +2711,8 @@ class ChatStore extends ChangeNotifier {
         } catch (e) {
           final reason = e is GatewayError ? _refusalReason(e) : null;
           if (reason != 'not_found') {
-            debugPrint('Could not migrate local pin: ${reason ?? _shortError(e)}');
+            debugPrint(
+                'Could not migrate local pin: ${reason ?? _shortError(e)}');
           }
         }
       }
@@ -2696,7 +2727,8 @@ class ChatStore extends ChangeNotifier {
 
   Future<void> _refreshPinMode() async {
     if (!_serverPins) {
-      await _loadLocalPins();
+      // Local pins hydrate on picker open / toggle, not on the roster read
+      // path, so a session list refresh never blocks on preference storage.
       return;
     }
     if (_pinMigration case final migration?) {
@@ -2711,21 +2743,11 @@ class ChatStore extends ChangeNotifier {
     if (wrote && !_disposed) await loadSessions();
   }
 
-  Future<void> _discardDeletedPin(String id) async {
+  void _discardDeletedPin(String id) {
+    // In-memory only, as today: the next local save (or the one-time
+    // migration, which tolerates not_found) retires the stored entry. A
+    // delete must not block on preference storage.
     if (_pinned.remove(id)) _notify();
-    if (!_serverPins) {
-      await _saveLocalPins();
-    } else {
-      try {
-        final prefs = await SharedPreferences.getInstance();
-        final ids = prefs.getStringList(_pinsKey);
-        if (ids != null && ids.remove(id)) {
-          await prefs.setStringList(_pinsKey, ids);
-        }
-      } catch (_) {
-        // The server already retired the row.
-      }
-    }
   }
 
   // ── Roster segmentation (pinned + time buckets) ───────────────────
@@ -2793,8 +2815,8 @@ class ChatStore extends ChangeNotifier {
     final out = <RosterSegment>[];
     // Pinned leads BOTH views: a pin is an explicit act and outranks the view.
     if (pinnedRows.isNotEmpty) {
-      pinnedRows.sort((a, b) =>
-          b.effectiveActivity.compareTo(a.effectiveActivity));
+      pinnedRows
+          .sort((a, b) => b.effectiveActivity.compareTo(a.effectiveActivity));
       out.add(RosterSegment('', pinnedRows));
     }
     if (_showBackgroundSessions) {
@@ -2805,8 +2827,7 @@ class ChatStore extends ChangeNotifier {
         });
       for (final label in labels) {
         final rows = byCategory[label]!
-          ..sort((a, b) =>
-              b.effectiveActivity.compareTo(a.effectiveActivity));
+          ..sort((a, b) => b.effectiveActivity.compareTo(a.effectiveActivity));
         out.add(RosterSegment(label, rows));
       }
     } else {
@@ -2816,8 +2837,7 @@ class ChatStore extends ChangeNotifier {
           // already arrives in this order (order=recent), but the WS
           // fallback and pinned back-fill can arrive in other orders, and
           // an explicit sort keeps the two paths identical.
-          ..sort((a, b) =>
-              b.effectiveActivity.compareTo(a.effectiveActivity));
+          ..sort((a, b) => b.effectiveActivity.compareTo(a.effectiveActivity));
         if (rows.isNotEmpty) out.add(RosterSegment(label, rows));
       }
     }
@@ -2897,8 +2917,15 @@ class ChatStore extends ChangeNotifier {
   // level), and `config.get fast` reports the service tier. The header's
   // model-name menu edits these LIVE (session-scoped config.set), which
   // applies to the next turn immediately — no restart, no settings round-trip.
-  static const reasoningLevels =
-      ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+  static const reasoningLevels = [
+    'minimal',
+    'low',
+    'medium',
+    'high',
+    'xhigh',
+    'max',
+    'ultra'
+  ];
   static const defaultReasoningEffort = 'medium';
   String _reasoningEffort = '';
   String get reasoningEffort => _reasoningEffort;
@@ -2945,9 +2972,8 @@ class ChatStore extends ChangeNotifier {
   /// Which runtime the confirmation belongs to (null when nothing is
   /// confirmed). Surfaced for diagnostics: "the flag is set" is meaningless
   /// unless it says SET ON THE RUNTIME THAT WILL RUN THE TURN.
-  String? get reasoningFlagRuntimeId => reasoningFlagConfirmed
-      ? _reasoningFlagSid
-      : null;
+  String? get reasoningFlagRuntimeId =>
+      reasoningFlagConfirmed ? _reasoningFlagSid : null;
 
   void _confirmReasoningFlag(String sid, String value) {
     _reasoningFlagSid = sid;
@@ -3188,7 +3214,8 @@ class ChatStore extends ChangeNotifier {
           // value the user has since changed, proves nothing about the turn
           // that is about to run.
           final writtenSid = _activeSessionId;
-          if (writtenSid != null && writtenSid.isNotEmpty &&
+          if (writtenSid != null &&
+              writtenSid.isNotEmpty &&
               v == (local ? '1' : '0')) {
             _confirmReasoningFlag(writtenSid, v);
           } else {
@@ -3521,10 +3548,10 @@ class ChatStore extends ChangeNotifier {
       }
       // The client already parked in authRequired for a rejected credential;
       // do NOT overwrite that with generic error — the UI branches on it.
-      _connectError = authRejected
-          ? reauthExplanation
-          : e.toString();
-      _conn = authRejected ? GwConnectionState.authRequired : GwConnectionState.error;
+      _connectError = authRejected ? reauthExplanation : e.toString();
+      _conn = authRejected
+          ? GwConnectionState.authRequired
+          : GwConnectionState.error;
       notifyListeners();
       rethrow;
     }
@@ -3912,7 +3939,8 @@ class ChatStore extends ChangeNotifier {
       } else {
         // An answer with no verifiable value: re-read the flag from the next
         // session.info rather than guessing which way the toggle moved.
-        _statusLine = 'YOLO state unconfirmed — waiting for the gateway to report it';
+        _statusLine =
+            'YOLO state unconfirmed — waiting for the gateway to report it';
         _notify();
       }
     } catch (e) {
@@ -3923,38 +3951,39 @@ class ChatStore extends ChangeNotifier {
   void _onServerRequest(ServerRequest req) {
     if (_requestKnown(req.id)) return;
     switch (req.method) {
-      case 'approval': {
-        // An approval belongs to ONE conversation. The card is scoped to it:
-        // showing another session's decision in whatever conversation happens
-        // to be open would put a decision in front of the user for a
-        // conversation they are not looking at. Anything else arrives as a
-        // notification instead.
-        // ALWAYS show the card. Suppressing a prompt the user cannot see leaves
-        // the agent blocked, or withdrawn entirely ("the attached client cannot
-        // answer approval requests"), and the request's session id is not
-        // guaranteed to be in the same id space as ours. Showing one decision
-        // beside the wrong conversation is a far smaller harm than a prompt
-        // that never appears. (An earlier version scoped this by session id;
-        // it is what silently hid these prompts.)
-        _pendingRequest = GatewayEvent(
-          type: 'approval.request',
-          sessionId: req.sessionId,
-          payload: req.params,
-        );
-        _pendingCardRequestId = req.id.toString();
-        _statusLine = 'Waiting for your input…';
-        final command = (req.params['command'] ?? '').toString();
-        _pushNotification(
-          title: 'Hermes needs approval',
-          body: command.isEmpty
-              ? 'A command is waiting for your decision.'
-              : command,
-          tag: 'approval-${req.requestId}',
-          sessionId: _activeStoredSessionId,
-        );
-        _notify();
-        return;
-      }
+      case 'approval':
+        {
+          // An approval belongs to ONE conversation. The card is scoped to it:
+          // showing another session's decision in whatever conversation happens
+          // to be open would put a decision in front of the user for a
+          // conversation they are not looking at. Anything else arrives as a
+          // notification instead.
+          // ALWAYS show the card. Suppressing a prompt the user cannot see leaves
+          // the agent blocked, or withdrawn entirely ("the attached client cannot
+          // answer approval requests"), and the request's session id is not
+          // guaranteed to be in the same id space as ours. Showing one decision
+          // beside the wrong conversation is a far smaller harm than a prompt
+          // that never appears. (An earlier version scoped this by session id;
+          // it is what silently hid these prompts.)
+          _pendingRequest = GatewayEvent(
+            type: 'approval.request',
+            sessionId: req.sessionId,
+            payload: req.params,
+          );
+          _pendingCardRequestId = req.id.toString();
+          _statusLine = 'Waiting for your input…';
+          final command = (req.params['command'] ?? '').toString();
+          _pushNotification(
+            title: 'Hermes needs approval',
+            body: command.isEmpty
+                ? 'A command is waiting for your decision.'
+                : command,
+            tag: 'approval-${req.requestId}',
+            sessionId: _activeStoredSessionId,
+          );
+          _notify();
+          return;
+        }
       case 'sudo':
       case 'secret':
       case 'vault.unlock_prompt':
@@ -3964,8 +3993,11 @@ class ChatStore extends ChangeNotifier {
         // A password prompt the user never sees would hang the turn silently,
         // so it always raises a notification as well as the in-composer card.
         _pushNotification(
-          title: req.method == 'sudo' ? 'Sudo password needed' : 'A value is needed',
-          body: (req.params['prompt'] ?? req.params['command'] ?? '').toString(),
+          title: req.method == 'sudo'
+              ? 'Sudo password needed'
+              : 'A value is needed',
+          body:
+              (req.params['prompt'] ?? req.params['command'] ?? '').toString(),
           tag: 'value-${req.id}',
           sessionId: req.sessionId == null || req.sessionId == _activeSessionId
               ? _activeStoredSessionId
@@ -4006,7 +4038,9 @@ class ChatStore extends ChangeNotifier {
         //    the gateway's own "renderer skipped" shape so the agent is never
         //    parked until the timeout.
         if (_windowOwnedVerbs.contains(req.method)) {
-          _client.respondErrorToServerRequest(req.id, GatewayClient.notShownCode,
+          _client.respondErrorToServerRequest(
+              req.id,
+              GatewayClient.notShownCode,
               'This client has no preview, terminal, window or theme surface.');
           return;
         }
@@ -4042,8 +4076,8 @@ class ChatStore extends ChangeNotifier {
   /// review finding 2). A submission naming a request the store no longer
   /// holds is stale and is dropped.
   void respondValue(String value, {required String requestId}) {
-    final idx = _pendingValueRequests.indexWhere(
-        (r) => r.id.toString() == requestId);
+    final idx =
+        _pendingValueRequests.indexWhere((r) => r.id.toString() == requestId);
     if (idx < 0) return; // Stale card (cancelled/expired/answered elsewhere).
     final req = _pendingValueRequests.removeAt(idx);
     _client.respondToServerRequest(req.id, {'value': value});
@@ -4145,8 +4179,9 @@ class ChatStore extends ChangeNotifier {
           // was skipped. Only a gateway that omits the flag falls back to the
           // heuristic, and it keeps the 2026-09-16 fix (never print the same
           // sentence on both sides of a tool block).
-          final flag =
-              ev.payload.containsKey('already_streamed') ? ev.payload['already_streamed'] : null;
+          final flag = ev.payload.containsKey('already_streamed')
+              ? ev.payload['already_streamed']
+              : null;
           if (authoritative.isNotEmpty) {
             if (flag == true) {
               m.setText(authoritative);
@@ -4474,7 +4509,8 @@ class ChatStore extends ChangeNotifier {
           if (text.isNotEmpty) {
             final ttl = ev.payload['ttl_ms'];
             _showNotice(GatewayNotice(
-              key: (ev.payload['key'] ?? ev.payload['id'] ?? 'notice').toString(),
+              key: (ev.payload['key'] ?? ev.payload['id'] ?? 'notice')
+                  .toString(),
               text: text,
               level: (ev.payload['level'] ?? 'info').toString(),
               kind: (ev.payload['kind'] ?? 'sticky').toString(),
@@ -4557,7 +4593,9 @@ class ChatStore extends ChangeNotifier {
               text: text.split('\n').first,
               level: 'info',
               kind: 'sticky',
-              detail: question.trim().isEmpty ? text : '? ${question.trim()}\n$text',
+              detail: question.trim().isEmpty
+                  ? text
+                  : '? ${question.trim()}\n$text',
             ));
             _pushNotification(
               title: ev.type == 'btw.complete'
@@ -4879,7 +4917,8 @@ class ChatStore extends ChangeNotifier {
             // While a turn is live the stream is ahead of the durable rows by one
             // segment, and replacing here is what leaves a busy conversation
             // showing only thinking traces.
-            (fresh[prefix].text.isEmpty && _messages[prefix].text.isNotEmpty)) &&
+            (fresh[prefix].text.isEmpty &&
+                _messages[prefix].text.isNotEmpty)) &&
         _sameRefs(fresh[prefix].attachments, _messages[prefix].attachments)) {
       if (fresh[prefix].text.isEmpty && _messages[prefix].text.isNotEmpty) {
         // Still take the durable read's authority on attachment refs (#33) while
@@ -5016,8 +5055,8 @@ class ChatStore extends ChangeNotifier {
     if (_messages.isEmpty ||
         _messages.last.role != 'assistant' ||
         !_messages.last.pending) {
-      _messages
-          .add(ChatMessage(role: 'assistant', pending: true, time: DateTime.now()));
+      _messages.add(
+          ChatMessage(role: 'assistant', pending: true, time: DateTime.now()));
     }
     return _messages.last;
   }
@@ -5094,8 +5133,8 @@ class ChatStore extends ChangeNotifier {
     if (_protocolProbed) return;
     _protocolProbed = true;
     try {
-      final res =
-          await _client.request('session.list', {'scope': 'stored', 'limit': 1});
+      final res = await _client
+          .request('session.list', {'scope': 'stored', 'limit': 1});
       final canonical = res['scope'] == 'stored';
       _canonical = canonical;
       _rosterCanonical = canonical;
@@ -5193,9 +5232,13 @@ class ChatStore extends ChangeNotifier {
   Future<List<dynamic>?> _readRosterTurns(String? current) async {
     final seq = ++_turnRosterSeq;
     try {
-      final res = await _client.request('session.active_list', {
-        if (current != null && current.isNotEmpty) 'current_session_id': current,
-      }, 5000);
+      final res = await _client.request(
+          'session.active_list',
+          {
+            if (current != null && current.isNotEmpty)
+              'current_session_id': current,
+          },
+          5000);
       final list = res['sessions'];
       if (list is! List) return null;
       if (!_disposed && seq == _turnRosterSeq) _applyRosterTurns(list);
@@ -5453,12 +5496,11 @@ class ChatStore extends ChangeNotifier {
       _noteExecutionGeneration(res);
       _activeSessionId = sid;
       _verifiedLiveSessionId = sid;
-      _activeStoredSessionId =
-          (res['resumed'] ??
-                  res['session_key'] ??
-                  res['stored_session_id'] ??
-                  id)
-              .toString();
+      _activeStoredSessionId = (res['resumed'] ??
+              res['session_key'] ??
+              res['stored_session_id'] ??
+              id)
+          .toString();
       _attachedStoredId = _activeStoredSessionId;
       _messages.clear();
       _transcriptEpoch++;
@@ -5760,8 +5802,8 @@ class ChatStore extends ChangeNotifier {
         tag: 'req-resume-canonical-${prompt['prompt_id'] ?? sid}',
       );
     } else if (pendingClarify is Map<String, dynamic>) {
-      _pendingRequest =
-          GatewayEvent(type: 'clarify.request', sessionId: sid, payload: pendingClarify);
+      _pendingRequest = GatewayEvent(
+          type: 'clarify.request', sessionId: sid, payload: pendingClarify);
       // A batch clarify replays the answers already locked, so a reconnecting
       // client restores its tick state instead of re-asking everything.
       _clarifyAnswers.clear();
@@ -5776,8 +5818,8 @@ class ChatStore extends ChangeNotifier {
         tag: 'req-resume-clarify',
       );
     } else if (pendingApproval is Map<String, dynamic>) {
-      _pendingRequest =
-          GatewayEvent(type: 'approval.request', sessionId: sid, payload: pendingApproval);
+      _pendingRequest = GatewayEvent(
+          type: 'approval.request', sessionId: sid, payload: pendingApproval);
       _statusLine = 'Waiting for your input…';
       _pushNotification(
         title: 'Hermes needs input',
@@ -5925,8 +5967,7 @@ class ChatStore extends ChangeNotifier {
       if (!_disposed) notifyListeners();
       return false;
     }
-    final isViewing =
-        id == _activeStoredSessionId || id == _activeSessionId;
+    final isViewing = id == _activeStoredSessionId || id == _activeSessionId;
     var target = isViewing ? (_activeSessionId ?? id) : id;
     int? generation;
     if (isViewing) {
@@ -6021,7 +6062,7 @@ class ChatStore extends ChangeNotifier {
         _resetTrackedStatus();
       }
       _sessions.removeWhere((s) => s.id == id);
-      await _discardDeletedPin(id);
+      _discardDeletedPin(id);
       if (!_disposed) notifyListeners();
       await loadSessions();
       return true;
@@ -6060,8 +6101,8 @@ class ChatStore extends ChangeNotifier {
         // The authority calls this `archive`; `set_hidden` is a retired verb.
         await _mutate('archive', {'archived': hidden}, sessionId: id);
       } else {
-        await _client
-            .request('session.set_hidden', {'session_id': id, 'hidden': hidden});
+        await _client.request(
+            'session.set_hidden', {'session_id': id, 'hidden': hidden});
       }
       if (hidden) _sessions.removeWhere((s) => s.id == id);
       await loadSessions();
@@ -6079,12 +6120,15 @@ class ChatStore extends ChangeNotifier {
     // id — the old call-site dropped it, so "Compress context" on a row
     // compressed whatever was on screen, not the row clicked.
     var sid = _activeSessionId;
-    if (storedId != null && storedId.isNotEmpty && storedId != _activeStoredSessionId) {
+    if (storedId != null &&
+        storedId.isNotEmpty &&
+        storedId != _activeStoredSessionId) {
       // The live roster may be cold (it is normally loaded by Settings):
       // refresh it once so the stored-key → runtime-sid lookup can resolve.
       if (_activeList.isEmpty) await loadActiveList();
-      final row =
-          _activeList.firstWhere((a) => a.id == storedId || a.sessionKey == storedId, orElse: () => const ActiveRow(id: ''));
+      final row = _activeList.firstWhere(
+          (a) => a.id == storedId || a.sessionKey == storedId,
+          orElse: () => const ActiveRow(id: ''));
       if (row.id.isEmpty) {
         return 'Not a live conversation — open it first to compress it';
       }
@@ -6122,9 +6166,8 @@ class ChatStore extends ChangeNotifier {
               expectedGeneration: generation)
           : await _client.request('session.compress', {'session_id': sid});
       final status = res['status']?.toString() ?? '';
-      final locked = res['lock_held'] == true ||
-          status == 'lock_held' ||
-          status == 'busy';
+      final locked =
+          res['lock_held'] == true || status == 'lock_held' || status == 'busy';
       _compressing = false;
       _statusLine = locked
           ? (res['message']?.toString() ?? 'Compression lock held')
@@ -6146,7 +6189,9 @@ class ChatStore extends ChangeNotifier {
   /// `session_key`; [cwd] the target directory.
   Future<String?> moveWorkspace(String id, String cwd) async {
     try {
-      if (_canonical && id != _activeStoredSessionId && id != _activeSessionId) {
+      if (_canonical &&
+          id != _activeStoredSessionId &&
+          id != _activeSessionId) {
         // A workspace rewrite is fenced on the session's execution generation,
         // which this app only holds for the conversation it has open.
         _statusLine = 'Not a live conversation — open it first to move it';
@@ -6268,8 +6313,7 @@ class ChatStore extends ChangeNotifier {
           // A turn started elsewhere (another client, a queued-prompt drain,
           // cron): reflect it — its events will keep the flag alive.
           _streaming = true;
-          _statusLine =
-              activeStatus == 'starting' ? 'Starting…' : 'Working…';
+          _statusLine = activeStatus == 'starting' ? 'Starting…' : 'Working…';
           _syncProcessPolling();
         } else if (_streaming &&
             (activeStatus == 'idle' ||
@@ -6280,7 +6324,8 @@ class ChatStore extends ChangeNotifier {
           _streaming = false;
           _statusLine = '';
         }
-        if (activeStatus == 'idle' || (activeStatus == 'starting' && pausedHere)) {
+        if (activeStatus == 'idle' ||
+            (activeStatus == 'starting' && pausedHere)) {
           // A turn that was STOPPED, here or on another client, may never
           // deliver its terminal event. Seal whatever it left open, so a row
           // that was interrupted keeps neither the working indicator nor a
@@ -6433,7 +6478,8 @@ class ChatStore extends ChangeNotifier {
     }
   }
 
-  Future<bool> _sendWithAttachments(String text, {required bool asQueue}) async {
+  Future<bool> _sendWithAttachments(String text,
+      {required bool asQueue}) async {
     final trimmed = text.trim();
     if (trimmed.isEmpty && pendingAttachments.isEmpty) return false;
     if (_client.state != GwConnectionState.open) {
@@ -6446,8 +6492,10 @@ class ChatStore extends ChangeNotifier {
     if (sid == null || sid.isEmpty || _disposed) return false;
     final generation = _attachGen;
     for (final image in List<PendingAttachment>.of(_queuedImages.values)) {
-      final ref = await attachImageBytes(image.bytes!, filename: image.filename);
-      if (_disposed || generation != _attachGen || sid != _activeSessionId) return false;
+      final ref =
+          await attachImageBytes(image.bytes!, filename: image.filename);
+      if (_disposed || generation != _attachGen || sid != _activeSessionId)
+        return false;
       if (!_pendingAttachments.contains(ref)) return false;
       _queuedImages.remove(image.ref);
     }
@@ -6695,8 +6743,8 @@ class ChatStore extends ChangeNotifier {
     // is refused outright. Send the generation the last snapshot reported; if
     // the gateway calls that value stale, the ONE honest repair is to re-read a
     // snapshot and retry with what it says now — never retry blindly.
-    Future<void> attempt(int? generation) => _client.request(
-        'session.interrupt', {
+    Future<void> attempt(int? generation) =>
+        _client.request('session.interrupt', {
           'session_id': _activeSessionId ?? sid,
           if (generation != null) 'execution_generation': generation,
         });
@@ -6882,8 +6930,8 @@ class ChatStore extends ChangeNotifier {
   Future<bool> _cancelQueuedRow(String sid, ServerPendingAdmission row,
       {bool retried = false}) async {
     try {
-      await _client.request(
-          'prompt.cancel', {'session_id': sid, 'admission_id': row.admissionId});
+      await _client.request('prompt.cancel',
+          {'session_id': sid, 'admission_id': row.admissionId});
       _afterRetiredAdmission(row.admissionId);
       return true;
     } catch (e) {
@@ -7046,6 +7094,7 @@ class ChatStore extends ChangeNotifier {
         'execution_generation': generation,
       });
     }
+
     _BusyControlResult outcome(Map<String, dynamic> res, int generation) {
       final status = (res['status'] ?? '').toString();
       if (status == 'queued' || status == 'redirected') {
@@ -7152,8 +7201,7 @@ class ChatStore extends ChangeNotifier {
       case '/stop':
         final stopped = await interrupt();
         return SlashDispatch(
-            type: 'exec',
-            output: stopped ? 'Stopped.' : 'Nothing is running.');
+            type: 'exec', output: stopped ? 'Stopped.' : 'Nothing is running.');
       case '/compact':
       case '/compress':
         final msg = await compressSession();
@@ -7250,8 +7298,8 @@ class ChatStore extends ChangeNotifier {
     final sid = _activeSessionId;
     final cmd = command.trim();
     if (sid == null || sid.isEmpty || cmd.isEmpty) {
-      return SlashDispatch(type: 'exec',
-          output: cmd.isEmpty ? '' : 'No active session');
+      return SlashDispatch(
+          type: 'exec', output: cmd.isEmpty ? '' : 'No active session');
     }
     // Commands that act on the CLIENT, not the session. A shared gateway
     // session refuses these by design (`unsupported_command`): opening a
@@ -7319,7 +7367,8 @@ class ChatStore extends ChangeNotifier {
           target: (res['target'] ?? '').toString(),
         );
       default:
-        return SlashDispatch(type: 'exec', output: (res['output'] ?? '').toString());
+        return SlashDispatch(
+            type: 'exec', output: (res['output'] ?? '').toString());
     }
   }
 
@@ -7379,7 +7428,8 @@ class ChatStore extends ChangeNotifier {
         // Re-run the alias target with the original argument, like the
         // desktop (`/alias-target <original-arg>`).
         final space = originalCommand.indexOf(' ');
-        final arg = space >= 0 ? originalCommand.substring(space + 1).trim() : '';
+        final arg =
+            space >= 0 ? originalCommand.substring(space + 1).trim() : '';
         _aliasDepth++;
         try {
           await execSlashDispatch(
@@ -7419,11 +7469,12 @@ class ChatStore extends ChangeNotifier {
     return active != null && sessionId == active;
   }
 
-  bool _queuedPromptOwnedByActive(QueuedPrompt q) => _ownedByActive(q.sessionId);
+  bool _queuedPromptOwnedByActive(QueuedPrompt q) =>
+      _ownedByActive(q.sessionId);
 
   /// The queue as the UI shows it: the owning conversation's entries only.
-  List<QueuedPrompt> get queuedPrompts => List.unmodifiable(
-      _queuedPrompts.where(_queuedPromptOwnedByActive));
+  List<QueuedPrompt> get queuedPrompts =>
+      List.unmodifiable(_queuedPrompts.where(_queuedPromptOwnedByActive));
 
   /// Steers the running turn has accepted but not yet replayed into history.
   /// ACK-driven and display-only (see [PendingSteer]); never persisted, never
@@ -7432,8 +7483,8 @@ class ChatStore extends ChangeNotifier {
   final List<PendingSteer> _pendingSteers = [];
 
   /// The pending steers as the UI shows them: the owning conversation's only.
-  List<PendingSteer> get pendingSteers =>
-      List.unmodifiable(_pendingSteers.where((s) => _ownedByActive(s.sessionId)));
+  List<PendingSteer> get pendingSteers => List.unmodifiable(
+      _pendingSteers.where((s) => _ownedByActive(s.sessionId)));
 
   /// Record an ACCEPTED correction. Called only on acceptance evidence (a
   /// `queued`/`redirected` ACK, or a legacy sidecar's `steered` submit status),
@@ -7627,22 +7678,26 @@ class ChatStore extends ChangeNotifier {
       // A corrupt entry must not stop startup.
     }
   }
+
   int _imageSequence = 0;
   bool _sending = false;
   bool get sendingAttachments => _sending;
   List<String> get pendingAttachments =>
       List.unmodifiable([..._pendingAttachments, ..._queuedImages.keys]);
   List<PendingAttachment> get attachmentDetails => List.unmodifiable([
-    for (final ref in _pendingAttachments)
-      if (_attachmentDetails[ref] != null) _attachmentDetails[ref]!,
-    ..._queuedImages.values,
-  ]);
+        for (final ref in _pendingAttachments)
+          if (_attachmentDetails[ref] != null) _attachmentDetails[ref]!,
+        ..._queuedImages.values,
+      ]);
 
   void queueImage(Uint8List bytes, {required String filename}) {
     ImageAttachmentService.validate(bytes);
     final ref = 'local-image:${++_imageSequence}';
-    _queuedImages[ref] = PendingAttachment(ref: ref, filename: filename,
-        sizeBytes: bytes.length, bytes: Uint8List.fromList(bytes));
+    _queuedImages[ref] = PendingAttachment(
+        ref: ref,
+        filename: filename,
+        sizeBytes: bytes.length,
+        bytes: Uint8List.fromList(bytes));
     _notify();
   }
 
@@ -7827,8 +7882,11 @@ class ChatStore extends ChangeNotifier {
       if (ref.isNotEmpty) {
         _pendingAttachments.add(ref);
         final copy = Uint8List.fromList(bytes);
-        _attachmentDetails[ref] = PendingAttachment(ref: ref, filename: filename,
-            sizeBytes: bytes.length, bytes: copy,
+        _attachmentDetails[ref] = PendingAttachment(
+            ref: ref,
+            filename: filename,
+            sizeBytes: bytes.length,
+            bytes: copy,
             mime: result.metadata['mime']?.toString());
         // Retain the bytes under the staged path: that is how the stored
         // transcript will name this image, and a phone cannot fetch a gateway
@@ -7858,7 +7916,8 @@ class ChatStore extends ChangeNotifier {
       return '';
     }
     if (bytes.length > maxAttachBytes) {
-      _attachError = 'That file is ${humanSize(bytes.length)}. The gateway takes '
+      _attachError =
+          'That file is ${humanSize(bytes.length)}. The gateway takes '
           'attachments up to ${humanSize(maxAttachBytes)} in one frame; a larger '
           'one is rejected and the connection drops.';
       _notify();
@@ -7892,8 +7951,8 @@ class ChatStore extends ChangeNotifier {
         return '';
       }
       if (!_pendingAttachments.contains(ref)) _pendingAttachments.add(ref);
-      _attachmentDetails[ref] = PendingAttachment(
-          ref: ref, filename: name, sizeBytes: bytes.length);
+      _attachmentDetails[ref] =
+          PendingAttachment(ref: ref, filename: name, sizeBytes: bytes.length);
       _notify();
       return ref;
     } catch (e) {
@@ -8098,7 +8157,8 @@ class ChatStore extends ChangeNotifier {
       _pendingRequest = null;
       _pendingCardRequestId = null;
       _clarifyAnswers.clear();
-      _fail('That prompt could not be answered (no request id); it was cleared.');
+      _fail(
+          'That prompt could not be answered (no request id); it was cleared.');
       return;
     }
     final isBatchQuestion = questionId != null && questionId.isNotEmpty;
@@ -8563,8 +8623,7 @@ class ChatStore extends ChangeNotifier {
     }
     try {
       final res = _canonical
-          ? await _setModelCanonical(value,
-              confirmExpensive: confirmExpensive)
+          ? await _setModelCanonical(value, confirmExpensive: confirmExpensive)
           : await _client.request('config.set', {
               'key': 'model',
               'value': value,
