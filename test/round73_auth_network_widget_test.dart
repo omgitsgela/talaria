@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/test/test_flutter_secure_storage_platform.dart';
 import 'package:flutter_secure_storage_platform_interface/flutter_secure_storage_platform_interface.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -93,6 +94,74 @@ void main() {
         reason: 'the ended-session banner must not condemn a usable set');
     model.dispose();
   });
+
+  // T5 (fix 5): after a browser sign-in resolves, the follow-up dial can hang
+  // on a flaky network. The screen must re-arm its buttons and show the failure
+  // after the same 25s watchdog the plain Connect path uses, instead of sitting
+  // disabled for minutes. RED before fix: _signInOAuth awaited connect with no
+  // watchdog.
+  testWidgets('a hung post-sign-in dial re-arms the screen after the watchdog',
+      (tester) async {
+    tester.view.physicalSize = const Size(1080, 2400);
+    tester.view.devicePixelRatio = 3.0;
+    addTearDown(tester.view.reset);
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(const MethodChannel('talaria/foreground'),
+            (call) async => null);
+    addTearDown(() => TestDefaultBinaryMessengerBinding.instance
+        .defaultBinaryMessenger
+        .setMockMethodCallHandler(const MethodChannel('talaria/foreground'), null));
+    FlutterSecureStoragePlatform.instance = TestFlutterSecureStoragePlatform({});
+    ConnectionScreen.httpFactoryForTest = (cfg) => GatewayHttp(cfg,
+        client: MockClient((req) async => http.Response('{}', 404)));
+    // The dial hangs forever on a Completer; only the watchdog can free the UI.
+    final hang = Completer<void>();
+    AppModel.clientFactoryForTest = (cfg) => _ControlledClient(cfg, hang.future);
+    final model = AppModel(
+        oauthRunner: _FakeRunner(), openBrowser: (_) async {});
+    await tester.pumpWidget(MaterialApp(home: ConnectionScreen(model: model)));
+    await tester.pump();
+    await tester.tap(find.text('Or sign in with Hermes'));
+    // Let the (instant) fake sign-in resolve and the hang begin.
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.text('Connecting…'), findsOneWidget,
+        reason: 'the post-sign-in dial is in flight');
+    // Advance past the 25s watchdog.
+    await tester.pump(const Duration(seconds: 26));
+    await tester.pump();
+    final connect =
+        tester.widget<FilledButton>(find.widgetWithText(FilledButton, 'Connect'));
+    expect(connect.onPressed, isNotNull,
+        reason: 'the watchdog must re-arm Connect when the dial outlives it');
+    expect(find.byKey(const ValueKey('connect_error_banner')), findsOneWidget,
+        reason: 'the screen must explain the stalled dial, not sit silent');
+    hang.completeError(GatewayError('dial finally timed out'));
+    await tester.pump();
+    await tester.pumpWidget(const SizedBox.shrink());
+    model.dispose();
+  });
+}
+
+/// A dial seam that returns a caller-controlled future, so a test can hold the
+/// connect open and let only the watchdog (or a superseding dial) resolve it.
+class _ControlledClient extends GatewayClient {
+  _ControlledClient(super.config, this.dial);
+  final Future<void> dial;
+  @override
+  Future<void> connect({bool isReconnect = false}) => dial;
+  @override
+  Future<Map<String, dynamic>> request(String method,
+      [Map<String, dynamic> params = const {}, int timeoutMs = 120000]) async {
+    if (method == 'session.create') return {'session_id': 'new-live'};
+    return {};
+  }
+  @override
+  Stream<GwConnectionState> get stateChanges => const Stream.empty();
+  @override
+  Stream<GatewayEvent> get events => const Stream.empty();
+  @override
+  Stream<ServerRequest> get serverRequests => const Stream.empty();
 }
 
 class _FakeRunner extends OAuthFlowRunner {
