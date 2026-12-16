@@ -86,12 +86,6 @@ class SteerGateway extends GatewayClient {
     };
   }
 
-  GatewayError _unknown(String method) => GatewayError(
-      'unknown method: $method',
-      code: -32601,
-      data: {'reason': 'unknown_method'},
-      method: method);
-
   @override
   Future<Map<String, dynamic>> request(String method,
       [Map<String, dynamic> params = const {}, int timeoutMs = 120000]) async {
@@ -394,12 +388,16 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 60));
 
-      expect(store.streaming, isFalse);
       // Pre-fix the drain lived only in _finishTurn's if(_streaming); the
       // reconcile never drained, so the queued message was stranded.
       expect(store.queuedPrompts, isEmpty,
           reason: 'an idle turn end must drain the client queue even when the '
               'terminal event was lost');
+      // The drain sends the follow-up, it does not discard it: the host saw
+      // exactly one submit (the drained text) and the next turn is running.
+      expect(gw.countOf('prompt.submit'), 1);
+      expect(store.streaming, isTrue,
+          reason: 'the drained follow-up started the next turn');
     });
 
     testWidgets(

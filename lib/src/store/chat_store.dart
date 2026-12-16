@@ -4699,14 +4699,6 @@ class ChatStore extends ChangeNotifier {
       // A delegated child that finished during the turn is authoritative from the
       // host's roster, not from the frame that went to whoever was attached.
       unawaited(refreshSessionSubagents());
-      // The turn is over: the steers it accepted are no longer pending. The
-      // post-turn history refresh replays them as transcript rows, so the strip
-      // must clear here or it would double-show what history already carries.
-      _clearActivePendingSteers();
-      // The turn is over: anything the user queued for "after this one" runs
-      // now. One attempt per turn end, so a failure leaves the message queued
-      // and visible rather than losing it.
-      unawaited(_drainQueuedPrompts());
       // The turn is over — refresh the authoritative dot state so the
       // sidebar shows idle (best-effort; sessions.changed covers it too).
       unawaited(reconcileActiveTurnStatus());
@@ -4732,6 +4724,19 @@ class ChatStore extends ChangeNotifier {
       // parked, paused, or achieved it (or the user just ran `/goal …`).
       unawaited(refreshGoal());
     }
+    // The turn is over: the steers it accepted are no longer pending, and
+    // anything the user queued for "after this one" runs now. Deliberately
+    // not gated on `_streaming`: a lost terminal event may already have been
+    // repaired by the idle reconcile (or a reconnect), and the replayed
+    // `message.complete` that lands after that repair must still clear the
+    // strip and drain the queue. The post-turn history refresh replays the
+    // accepted steers as transcript rows, so a strip left standing would
+    // double-show what history already carries. One drain attempt per turn
+    // end: a failure leaves the message queued and visible rather than
+    // losing it, and the drain's in-flight guard keeps a second call from
+    // double-sending.
+    _clearActivePendingSteers();
+    unawaited(_drainQueuedPrompts());
     _scheduleSessionRefresh();
   }
 
@@ -5938,12 +5943,32 @@ class ChatStore extends ChangeNotifier {
           // spinning trace. Deliberately not gated on `_streaming`: repeated
           // interrupts are exactly how a row from an earlier turn stays stuck.
           _sealPendingTranscript();
+          // The same idle verdict retires the pending-steer strip and drains
+          // the client queue: the turn they waited on is over even though
+          // this client never saw its terminal event. The post-turn history
+          // refresh replays the accepted steers as rows, so a strip left
+          // standing would double-show them.
+          _clearActivePendingSteers();
+          unawaited(_drainQueuedPrompts());
+          // The flag repair also unblocks the history pull that
+          // sessions.changed armed while this client still looked busy:
+          // retry it now so the accepted steer row lands in the transcript
+          // instead of waiting for the next broadcast.
+          _scheduleSessionRefresh();
         }
       } else if (_streaming && _activeSessionSeenLive) {
         // The session is no longer a live gateway session at all (finalized,
         // or the gateway process restarted): the local flag is stale.
         _streaming = false;
         _statusLine = '';
+        // A session that is gone ends its turn just as surely as an idle
+        // verdict: retire the strip and drain the queue here too, or both
+        // strand on a terminal event that can never arrive.
+        _clearActivePendingSteers();
+        unawaited(_drainQueuedPrompts());
+        // Same retry as the idle verdict: the pending history pull was
+        // armed while the stale flag still blocked it.
+        _scheduleSessionRefresh();
       }
       if (activeStatus == null &&
           !_streaming &&
@@ -7081,9 +7106,13 @@ class ChatStore extends ChangeNotifier {
 
   /// Drop the active conversation's pending steers: the turn they were steering
   /// is over, and the post-turn history refresh replays them as transcript rows.
+  /// Called on the authoritative turn end (the idle reconcile as well as the
+  /// terminal event), never keyed to the local streaming flag. Removes by the
+  /// same ownership predicate the getter displays with, so legacy entries
+  /// stored with the empty wildcard id retire too instead of showing forever.
   void _clearActivePendingSteers() {
     final before = _pendingSteers.length;
-    _pendingSteers.removeWhere((s) => s.sessionId == _activeStoredSessionId);
+    _pendingSteers.removeWhere((s) => _ownedByActive(s.sessionId));
     if (_pendingSteers.length != before) _notify();
   }
 
