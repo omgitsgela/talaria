@@ -535,6 +535,7 @@ class _HomeScreenState extends State<HomeScreen> {
       }
       e.visitChildElements(visit);
     }
+
     visit(context as Element);
     return out;
   }
@@ -1696,9 +1697,7 @@ class _ChatAppbar extends StatelessWidget {
                       Icon(
                         connected
                             ? Icons.check_circle
-                            : (reauth
-                                ? Icons.lock_reset
-                                : Icons.error_outline),
+                            : (reauth ? Icons.lock_reset : Icons.error_outline),
                         color: connected ? cs.primary : cs.error,
                         size: 20,
                       ),
@@ -2460,8 +2459,7 @@ class _ComposerState extends State<_Composer> {
       // attach looked like nothing happened.
       final why = store.attachError ?? 'Could not attach $name.';
       store.clearAttachError();
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text(why)));
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(why)));
       return;
     }
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
@@ -2593,8 +2591,10 @@ class _ComposerState extends State<_Composer> {
                           tooltip: store.voiceOn
                               ? 'Voice off'
                               : 'Voice (push-to-talk)',
-                          icon: Icon(store.voiceOn ? Icons.mic : Icons.mic_none),
-                          color: store.voiceOn ? theme.colorScheme.primary : null,
+                          icon:
+                              Icon(store.voiceOn ? Icons.mic : Icons.mic_none),
+                          color:
+                              store.voiceOn ? theme.colorScheme.primary : null,
                           onPressed: _toggleVoice,
                         ),
                         IconButton(
@@ -2822,59 +2822,51 @@ class _MarqueeTextState extends State<MarqueeText>
   }
 }
 
-/// Small status dot for a session row, colored like the desktop sidebar:
-///   - `working`     → filled accent, BREATHING (the turn is running)
-///   - `needs-input` → filled amber (a clarify/approval is blocking — the
-///                     only state that demands a response)
-///   - anything else → faint outline (idle / no live turn)
-///
-/// The working state has to move. A row that is merely colored like every
-/// other row cannot answer "is that conversation still doing something?" from
-/// across the room, and a turn can run for minutes with the transcript off
-/// screen. The same pulse the activity panel header uses, so both surfaces say
-/// the same thing the same way.
+/// Conversation status from the live, background and dashboard rosters.
+/// Leave the slot in place when there is no evidence for a dot.
 class _SessionDot extends StatelessWidget {
   const _SessionDot({required this.state});
-  final String state;
+  final String? state;
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    if (state == 'working') {
-      return Semantics(label: 'Working', child: const WorkingPulse());
-    }
-    final Color color;
-    final bool filled;
-    switch (state) {
-      case 'needs-input':
-        color = const Color(0xFFE0A800); // amber
-        filled = true;
-      case 'stalled':
-        // A conversation whose queue is blocked by a turn the gateway lost
-        // across a restart. Amber, like "needs input", because it does — but an
-        // OPEN ring, because nothing is running: rendering this as `working`
-        // (a spinner) is what made the stall look like progress on the phone.
-        color = const Color(0xFFE0A800); // amber
-        filled = false;
-      default:
-        color = cs.outlineVariant;
-        filled = false;
-    }
-    return Semantics(
-      label: switch (state) {
-        'needs-input' => 'Needs input',
-        'stalled' => 'Paused: a turn was lost',
-        _ => 'Idle',
-      },
-      child: Container(
-        width: state == 'idle' ? 7 : 9,
-        height: state == 'idle' ? 7 : 9,
-        decoration: BoxDecoration(
-          shape: BoxShape.circle,
-          color: filled ? color : Colors.transparent,
-          border: filled ? null : Border.all(color: color, width: 1),
+    final (label, color, filled, diameter) = switch (state) {
+      'working' => ('Working', cs.primary, true, 9.0),
+      'needs-input' => ('Needs input', const Color(0xFFE0A800), true, 9.0),
+      'background' => ('Background work', cs.onSurfaceVariant, false, 9.0),
+      'unread' => ('Unread', const Color(0xFF10B981), true, 9.0),
+      'idle' => ('Idle', cs.outlineVariant, true, 5.0),
+      // The lost-admission ring reports a real paused FIFO, not turn silence.
+      'stalled' => (
+          'Paused: a turn was lost',
+          const Color(0xFFE0A800),
+          false,
+          9.0
         ),
-      ),
+      _ => (null, Colors.transparent, false, 0.0),
+    };
+    return SizedBox.square(
+      dimension: 9,
+      child: label == null
+          ? null
+          : Center(
+              child: Semantics(
+                container: true,
+                label: label,
+                child: state == 'working'
+                    ? const WorkingPulse()
+                    : Container(
+                        width: diameter,
+                        height: diameter,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: filled ? color : Colors.transparent,
+                          border: filled ? null : Border.all(color: color),
+                        ),
+                      ),
+              ),
+            ),
     );
   }
 }
@@ -2892,15 +2884,6 @@ class SessionsSheet extends StatefulWidget {
 class _SessionsSheetState extends State<SessionsSheet> {
   ChatStore get store => widget.store;
 
-  /// Persisted pinned-set key, scoped to the gateway host so a different
-  /// gateway keeps its own pins (same pattern as the model-picker bookmarks).
-  static const _pinsPfx = 'talaria.pins.';
-  String get _pinsKey {
-    final host =
-        Uri.tryParse(store.config.baseUrl)?.host ?? store.config.baseUrl.trim();
-    return '$_pinsPfx$host';
-  }
-
   /// Persisted "show non-human sessions" preference, scoped to the gateway
   /// host like the pin set: a different gateway keeps its own answer.
   static const _backgroundPfx = 'talaria.showBackground.';
@@ -2913,8 +2896,8 @@ class _SessionsSheetState extends State<SessionsSheet> {
   @override
   void initState() {
     super.initState();
-    _loadPins();
     _loadBackgroundPref();
+    store.hydrateLocalPins();
     _search.addListener(_onSearch);
   }
 
@@ -2973,28 +2956,6 @@ class _SessionsSheetState extends State<SessionsSheet> {
     _search.removeListener(_onSearch);
     _search.dispose();
     super.dispose();
-  }
-
-  /// Hydrate the store's in-memory pinned set from prefs. Best-effort: a
-  /// missing/corrupt pref file simply yields an unpinned list.
-  Future<void> _loadPins() async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final ids = prefs.getStringList(_pinsKey) ?? const <String>[];
-      store.applyPinned(ids, clear: true);
-    } catch (_) {
-      // Leave the set empty on failure.
-    }
-  }
-
-  /// Persist the current pinned set to prefs (fire-and-forget).
-  Future<void> _savePins() async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setStringList(_pinsKey, store.pinnedIds.toList());
-    } catch (_) {
-      // In-memory set remains the source of truth.
-    }
   }
 
   @override
@@ -3193,14 +3154,7 @@ class _SessionsSheetState extends State<SessionsSheet> {
             ),
       title: Row(
         children: [
-          // Per-conversation status dot — accent while a turn is running,
-          // amber when a clarify/approval is blocking (the only "act now"
-          // state), a faint dot when idle. The ACTIVE row uses the store's
-          // live state; other rows use the last gateway-reported status.
-          _SessionDot(
-            state:
-                active ? store.activeSessionState : store.sessionDotState(s.id),
-          ),
+          _SessionDot(state: store.rosterDotState(s)),
           const SizedBox(width: 8),
           Expanded(
             child: Text(s.title.isEmpty ? 'Untitled' : s.title,
@@ -3211,8 +3165,7 @@ class _SessionsSheetState extends State<SessionsSheet> {
           if (badge != null) _SourceBadge(label: badge),
         ],
       ),
-      subtitle: Text(
-          s.preview.isEmpty ? _ts(s.effectiveActivity) : s.preview,
+      subtitle: Text(s.preview.isEmpty ? _ts(s.effectiveActivity) : s.preview,
           overflow: TextOverflow.ellipsis, style: theme.textTheme.bodySmall),
       trailing: PopupMenuButton<String>(
         itemBuilder: (context) => [
@@ -3268,11 +3221,15 @@ class _SessionsSheetState extends State<SessionsSheet> {
         onSelected: (v) async {
           switch (v) {
             case 'pin':
-              final nowPinned = store.togglePin(s.id);
-              await _savePins();
-              if (context.mounted) {
-                ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-                    content: Text(nowPinned ? 'Pinned to top' : 'Unpinned')));
+              final messenger = ScaffoldMessenger.of(context);
+              final nowPinned = !store.isPinned(s.id);
+              final error = await store.setPinned(s.id, nowPinned);
+              // The row can move between sections while the write is pending.
+              if (mounted && messenger.mounted) {
+                messenger.showSnackBar(SnackBar(
+                  content:
+                      Text(error ?? (nowPinned ? 'Pinned to top' : 'Unpinned')),
+                ));
               }
             case 'rename':
               final title = await _promptTitle(context, s.title);
@@ -3300,12 +3257,6 @@ class _SessionsSheetState extends State<SessionsSheet> {
               final confirmed = await _confirmDelete(context, s.title);
               if (confirmed != true) break;
               final ok = await store.deleteSession(s.id);
-              // A deleted conversation can't stay pinned; persist the cleanup
-              // so a re-open doesn't resurrect a phantom pin.
-              if (ok && store.isPinned(s.id)) {
-                store.togglePin(s.id);
-                await _savePins();
-              }
               // A delete that silently does nothing is the old bug — always
               // tell the user what happened.
               if (context.mounted) {

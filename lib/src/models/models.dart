@@ -12,6 +12,10 @@ class SessionRow {
     this.lastActiveAt = 0,
     this.messageCount = 0,
     this.source = '',
+    this.pinned,
+    this.runtimeRevision,
+    this.unread,
+    this.resolvedId,
   });
 
   final String id;
@@ -21,6 +25,10 @@ class SessionRow {
   final double lastActiveAt; // unix seconds; 0 = gateway row lacked it
   final int messageCount;
   final String source;
+  final bool? pinned; // null when the source does not report server pins
+  final int? runtimeRevision;
+  final bool? unread; // dashboard-only evidence
+  final String? resolvedId; // physical alias from a stored picker row
 
   /// What "most recent" means for this row: the gateway's last-activity
   /// stamp when the source provided one, else creation time. REST
@@ -29,7 +37,8 @@ class SessionRow {
   /// which is exactly the pre-1.4.6 behavior, never a wrong zero-bucket.
   double get effectiveActivity => lastActiveAt > 0 ? lastActiveAt : startedAt;
 
-  factory SessionRow.fromJson(Map<String, dynamic> j) => SessionRow(
+  factory SessionRow.fromJson(Map<String, dynamic> j, {bool dashboard = true}) =>
+      SessionRow(
         id: (j['id'] ?? j['resolved_id'] ?? '') as String,
         title: (j['title'] ?? '') as String,
         preview: (j['preview'] ?? '') as String,
@@ -42,16 +51,32 @@ class SessionRow {
                 : 0),
         messageCount: j['message_count'] is int ? j['message_count'] as int : 0,
         source: (j['source'] ?? '') as String,
+        pinned: j['pinned'] is bool ? j['pinned'] as bool : null,
+        unread: dashboard && j['unread'] is bool ? j['unread'] as bool : null,
+        resolvedId:
+            j['resolved_id'] is String ? j['resolved_id'] as String : null,
+        runtimeRevision: j['runtime_revision'] is int
+            ? j['runtime_revision'] as int
+            : null,
       );
 
-  SessionRow copyWithTitle(String title) => SessionRow(
+  SessionRow copyWithTitle(String title) => _copy(title: title);
+
+  SessionRow copyWithSidebar({bool? pinned, int? revision}) =>
+      _copy(pinned: pinned, revision: revision);
+
+  SessionRow _copy({String? title, bool? pinned, int? revision}) => SessionRow(
         id: id,
-        title: title,
+        title: title ?? this.title,
         preview: preview,
         startedAt: startedAt,
         lastActiveAt: lastActiveAt,
         messageCount: messageCount,
         source: source,
+        pinned: pinned ?? this.pinned,
+        runtimeRevision: revision ?? runtimeRevision,
+        unread: unread,
+        resolvedId: resolvedId,
       );
 }
 
