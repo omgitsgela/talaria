@@ -181,23 +181,31 @@ void main() {
   testWidgets('revision conflict rolls back, surfaces reason and pulls again',
       (tester) async {
     final write = Completer<Json>();
+    final healing = Completer<http.Response>();
     var reads = 0;
     final gw = RosterGateway(cfg)
       ..answer = (method, _) => method == 'session.mutate' ? write.future : {};
     final store = rosterStore(
-        gw, (_) => rosterReply([pinRow(false, revision: 7 + reads++)]));
+        gw, (_) => ++reads < 3 ? rosterReply([pinRow(false)]) : healing.future);
     await store.loadSessions();
     await showRoster(tester, store);
     await choosePin(tester);
     expect(store.isPinned('cold'), isTrue);
     expect(gw.callsFor('session.mutate'), hasLength(1));
+    await store.loadSessions();
+    expect(store.isPinned('cold'), isTrue,
+        reason: 'the write is still pending');
     write.completeError(GatewayError('Refused',
         code: 4001, data: {'reason': 'revision_conflict', 'revision': 8}));
     await tester.pumpAndSettle();
     expect(store.isPinned('cold'), isFalse);
     expect(find.textContaining('revision_conflict'), findsOneWidget);
-    expect(reads, 2);
+    expect(reads, 3);
     expect(gw.callsFor('session.resume'), isEmpty);
+    healing.complete(rosterReply([pinRow(true, revision: 8)]));
+    await tester.pumpAndSettle();
+    expect(store.isPinned('cold'), isTrue,
+        reason: 'the fresh server flag wins');
   });
 
   testWidgets('an unrelated receipt is refused rather than counted as a pin',
@@ -267,20 +275,56 @@ void main() {
   test('migration uploads once; server false beats stale local data afterward',
       () async {
     SharedPreferences.setMockInitialValues({
-      localKey: ['cold'],
+      localKey: ['cold', 'gone'],
       'talaria.pins.other.example': ['untouched'],
     });
     final gw = RosterGateway(cfg);
+    final coldStarted = Completer<void>();
+    final goneStarted = Completer<void>();
+    final releaseColdWrite = Completer<void>();
+    final releaseGoneWrite = Completer<void>();
+    final staleReadStarted = Completer<void>();
+    final stale = Completer<http.Response>();
     var row = pinRow(false);
-    gw.answer = (method, params) {
+    var reads = 0;
+    gw.answer = (method, params) async {
       if (method != 'session.mutate') return {};
+      if (params['session_id'] == 'gone') {
+        goneStarted.complete();
+        await releaseGoneWrite.future;
+        throw GatewayError('Refused',
+            code: 4001, data: {'reason': 'not_found'});
+      }
+      coldStarted.complete();
+      await releaseColdWrite.future;
       row = pinRow(true, revision: 8);
       return pinReceipt(params);
     };
-    final store = rosterStore(gw, (_) => rosterReply([row]));
-    await store.loadSessions();
-    expect(gw.callsFor('session.mutate'), hasLength(1));
+    final store = rosterStore(gw, (request) {
+      if (request.url.path != '/api/sessions') return http.Response('', 404);
+      if (++reads == 2) {
+        staleReadStarted.complete();
+        return stale.future;
+      }
+      return rosterReply([row]);
+    });
+    final migration = store.loadSessions();
+    await coldStarted.future.timeout(const Duration(seconds: 2));
     expect(gw.callsFor('session.mutate').single['expected_revision'], 7);
+    expect(goneStarted.isCompleted, isFalse);
+    final old = store.loadSessions();
+    await staleReadStarted.future.timeout(const Duration(seconds: 2));
+    releaseColdWrite.complete();
+    await goneStarted.future.timeout(const Duration(seconds: 2));
+    expect(store.isPinned('cold'), isTrue);
+    stale.complete(rosterReply([pinRow(false)]));
+    await Future<void>.delayed(Duration.zero);
+    expect(store.isPinned('cold'), isTrue,
+        reason: 'the old read preceded the receipt');
+    releaseGoneWrite.complete();
+    await Future.wait([migration, old]);
+    expect(gw.callsFor('session.mutate').map((p) => p['session_id']),
+        ['cold', 'gone']);
     expect(store.isPinned('cold'), isTrue);
     final prefs = await SharedPreferences.getInstance();
     expect(prefs.getStringList(localKey) ?? [], isEmpty);

@@ -2609,7 +2609,7 @@ class ChatStore extends ChangeNotifier {
     _updatePinRow(id, committed, pinned: pinned);
     if (committed > (_revisions[id] ?? -1)) _revisions[id] = committed;
     if (id == _activeSessionId && committed > (_revision ?? -1)) {
-      _noteMutationRevision(id, receipt);
+      _revision = committed;
     }
   }
 
@@ -2627,10 +2627,10 @@ class ChatStore extends ChangeNotifier {
       final prefs = await SharedPreferences.getInstance();
       final ids = prefs.getStringList(_pinsKey)
           ?.where((id) => id.isNotEmpty).toSet();
-      if (ids == null || ids.isEmpty || prefs.getBool(_pinsMigratedKey) == true) {
-        _pinMigrationChecked = true;
-        return false;
-      }
+      final alreadyMigrated = prefs.getBool(_pinsMigratedKey) == true;
+      // Do not repeat attempted writes in this store if saving the marker fails.
+      _pinMigrationChecked = true;
+      if (ids == null || ids.isEmpty || alreadyMigrated) return false;
       for (final id in ids) {
         if (_disposed) return wrote;
         final index = _sessions.indexWhere((row) => row.id == id);
@@ -2647,7 +2647,6 @@ class ChatStore extends ChangeNotifier {
         }
       }
       if (!_disposed && await prefs.setBool(_pinsMigratedKey, true)) {
-        _pinMigrationChecked = true;
         await prefs.remove(_pinsKey);
       }
     } catch (_) {
