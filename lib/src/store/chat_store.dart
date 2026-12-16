@@ -4513,6 +4513,10 @@ class ChatStore extends ChangeNotifier {
       // A delegated child that finished during the turn is authoritative from the
       // host's roster, not from the frame that went to whoever was attached.
       unawaited(refreshSessionSubagents());
+      // The turn is over: the steers it accepted are no longer pending. The
+      // post-turn history refresh replays them as transcript rows, so the strip
+      // must clear here or it would double-show what history already carries.
+      _clearActivePendingSteers();
       // The turn is over: anything the user queued for "after this one" runs
       // now. One attempt per turn end, so a failure leaves the message queued
       // and visible rather than losing it.
@@ -5014,6 +5018,11 @@ class ChatStore extends ChangeNotifier {
     // until a human discards it; a viewer that never reads this key shows a
     // working conversation that can never reply, and no way out.
     _notePending(res);
+    // A snapshot reporting the turn idle means any steer this client still
+    // shows as pending belongs to a turn that is over: drop it (the history
+    // rows above already carry it). A running snapshot keeps the strip, so
+    // switching back to a still-running conversation shows it again.
+    if (res['running'] != true) _clearActivePendingSteers();
     // The snapshot is also the only carrier of this conversation's task list.
     _hydrateActivityFromSnapshot(res);
     // Background processes are the other thing a snapshot does NOT carry: the
@@ -6021,6 +6030,9 @@ class ChatStore extends ChangeNotifier {
         final status = queuedStatus;
         if (status == 'steered') {
           _statusLine = 'Steer queued — arrives after the next tool call';
+          // Sidecar parity: the legacy host applied the steer server-side and
+          // answered steered. Same ACK-driven strip as the canonical path.
+          _notePendingSteer(fullText, sendStored ?? '', _execGen ?? 0);
         } else if (status == 'redirected') {
           _statusLine = 'Turn redirected';
         } else if (status == 'queued') {
@@ -6463,6 +6475,10 @@ class ChatStore extends ChangeNotifier {
     _BusyControlResult outcome(Map<String, dynamic> res, int generation) {
       final status = (res['status'] ?? '').toString();
       if (status == 'queued' || status == 'redirected') {
+        // Acceptance evidence: the turn took the correction. It creates no
+        // admission row and no push event, so the strip is its only mid-turn
+        // trace until the post-turn history refresh replays it.
+        _notePendingSteer(text, stored, generation);
         return const _BusyControlResult(_BusyControlKind.accepted);
       }
       // A rejection carrying delivered:false AT THIS generation is the safe
@@ -6818,18 +6834,53 @@ class ChatStore extends ChangeNotifier {
   /// display in, or drain into, another (Angela's 1.4.0 report).
   final List<QueuedPrompt> _queuedPrompts = [];
 
-  /// True when [q] belongs to the conversation currently on screen. An entry
-  /// with no owning conversation (a pre-pairing persisted entry) drains into
-  /// whatever is active, matching the model's documented meaning of empty.
-  bool _queuedPromptOwnedByActive(QueuedPrompt q) {
-    if (q.sessionId.isEmpty) return true;
+  /// True when [sessionId] (a STORED key) belongs to the conversation currently
+  /// on screen. An entry with no owning conversation (a pre-pairing persisted
+  /// entry) drains into whatever is active, matching the model's documented
+  /// meaning of empty. Shared by the queue and the pending-steer strip so both
+  /// hide on a session switch with exactly the same ownership rule.
+  bool _ownedByActive(String sessionId) {
+    if (sessionId.isEmpty) return true;
     final active = _activeStoredSessionId;
-    return active != null && q.sessionId == active;
+    return active != null && sessionId == active;
   }
+
+  bool _queuedPromptOwnedByActive(QueuedPrompt q) => _ownedByActive(q.sessionId);
 
   /// The queue as the UI shows it: the owning conversation's entries only.
   List<QueuedPrompt> get queuedPrompts => List.unmodifiable(
       _queuedPrompts.where(_queuedPromptOwnedByActive));
+
+  /// Steers the running turn has accepted but not yet replayed into history.
+  /// ACK-driven and display-only (see [PendingSteer]); never persisted, never
+  /// editable. Filtered by the same ownership rule as the queue, so a session
+  /// switch hides them with no extra bookkeeping.
+  final List<PendingSteer> _pendingSteers = [];
+
+  /// The pending steers as the UI shows them: the owning conversation's only.
+  List<PendingSteer> get pendingSteers =>
+      List.unmodifiable(_pendingSteers.where((s) => _ownedByActive(s.sessionId)));
+
+  /// Record an ACCEPTED correction. Called only on acceptance evidence (a
+  /// `queued`/`redirected` ACK, or a legacy sidecar's `steered` submit status),
+  /// never on a refusal: those fall back to the editable queue instead.
+  void _notePendingSteer(String text, String sessionId, int generation) {
+    _pendingSteers.add(PendingSteer(
+      id: 'ps${DateTime.now().microsecondsSinceEpoch}',
+      text: text,
+      sessionId: sessionId,
+      generation: generation,
+    ));
+    _notify();
+  }
+
+  /// Drop the active conversation's pending steers: the turn they were steering
+  /// is over, and the post-turn history refresh replays them as transcript rows.
+  void _clearActivePendingSteers() {
+    final before = _pendingSteers.length;
+    _pendingSteers.removeWhere((s) => s.sessionId == _activeStoredSessionId);
+    if (_pendingSteers.length != before) _notify();
+  }
 
   static const String _queuedPrefsKey = 'queued_prompts_v1';
   bool _drainingQueued = false;

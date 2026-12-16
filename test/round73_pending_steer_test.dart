@@ -46,11 +46,22 @@ class SteerGateway extends GatewayClient {
   /// The gateway does not serve the correction verb.
   bool controlUnsupported = false;
 
-  /// Rows the post-turn history refresh replays. An accepted steer is appended
-  /// here as a user row, exactly as the gateway persists it.
-  List<Map<String, dynamic>> historyRows = [
-    {'role': 'user', 'content': 'hello', 'row_id': 1, 'timestamp': 1.0},
-  ];
+  /// Per-conversation transcripts. An accepted steer is appended to the OWNING
+  /// conversation's rows as a user row, exactly as the gateway persists it; a
+  /// different conversation must never replay another conversation's steer.
+  final Map<String, List<Map<String, dynamic>>> _history = {
+    'stored-1': [
+      {'role': 'user', 'content': 'hello', 'row_id': 1, 'timestamp': 1.0},
+    ],
+  };
+  String activeStored = 'stored-1';
+
+  List<Map<String, dynamic>> _rowsFor(String stored) =>
+      _history.putIfAbsent(stored, () => <Map<String, dynamic>>[]);
+
+  /// Steers accepted mid-turn but not yet replayed into history. They land as
+  /// user rows only when the turn ends (see [emit] on message.complete).
+  final Map<String, List<String>> _acceptedSteers = {};
 
   final GwConnectionState _state = GwConnectionState.open;
   @override
@@ -66,19 +77,22 @@ class SteerGateway extends GatewayClient {
     _stateCtl.add(GwConnectionState.open);
   }
 
-  Map<String, dynamic> _snapshot(String stored) => {
-        'session_id': 'live-$stored',
-        'stored_session_id': stored,
-        'subscription_id': 'sub-1',
-        'authority_epoch': 7,
-        'revision': 7,
-        'execution_generation': generation,
-        'running': running,
-        'message_count': historyRows.length,
-        'messages': historyRows.map((r) => Map<String, dynamic>.from(r)).toList(),
-        'pending': const <Map<String, dynamic>>[],
-        'info': {'model': 'test-model', 'yolo': false},
-      };
+  Map<String, dynamic> _snapshot(String stored) {
+    final rows = _rowsFor(stored);
+    return {
+      'session_id': 'live-$stored',
+      'stored_session_id': stored,
+      'subscription_id': 'sub-1',
+      'authority_epoch': 7,
+      'revision': 7,
+      'execution_generation': generation,
+      'running': running,
+      'message_count': rows.length,
+      'messages': rows.map((r) => Map<String, dynamic>.from(r)).toList(),
+      'pending': const <Map<String, dynamic>>[],
+      'info': {'model': 'test-model', 'yolo': false},
+    };
+  }
 
   GatewayError _unknown(String method) => GatewayError(
       'unknown method: $method',
@@ -107,15 +121,11 @@ class SteerGateway extends GatewayClient {
       if (controlRejected) {
         return {'status': 'rejected', 'execution_generation': generation};
       }
-      // Acceptance: the gateway persists the steer as a user history row, but
-      // publishes no live event for it. The strip is the only mid-turn trace.
-      historyRows.add({
-        'role': 'user',
-        'content': params['text'],
-        'display_kind': 'steer',
-        'row_id': historyRows.length + 1,
-        'timestamp': 2.0,
-      });
+      // Acceptance: the turn took the steer, but it is NOT in history yet. The
+      // gateway persists it and only replays it as a user row at the post-turn
+      // refresh, with no live event mid-turn. Hold it until the turn ends.
+      _acceptedSteers.putIfAbsent(activeStored, () => <String>[]).add(
+          params['text'].toString());
       return {
         'status': method == 'session.steer' ? 'queued' : 'redirected',
         'text': params['text'],
@@ -131,13 +141,17 @@ class SteerGateway extends GatewayClient {
       };
     }
 
+    if (method == 'session.resume') {
+      activeStored = params['session_id']?.toString() ?? 'stored-1';
+      return _snapshot(activeStored);
+    }
+
     return switch (method) {
-      'session.resume' =>
-        _snapshot(params['session_id']?.toString() ?? 'stored-1'),
       'session.create' => _snapshot('stored-1'),
       'session.history' => {
-          'messages':
-              historyRows.map((r) => Map<String, dynamic>.from(r)).toList(),
+          'messages': _rowsFor(activeStored)
+              .map((r) => Map<String, dynamic>.from(r))
+              .toList(),
         },
       'session.active_list' => {
           'sessions': [
@@ -152,7 +166,7 @@ class SteerGateway extends GatewayClient {
               'title': 'Steer',
               'source': 'local',
               'started_at': 1.0,
-              'message_count': historyRows.length,
+              'message_count': _rowsFor('stored-1').length,
               'running': running,
               'last_active_at': 2.0,
             }
@@ -169,8 +183,24 @@ class SteerGateway extends GatewayClient {
   }
 
   void emit(String type, Map<String, dynamic> data,
-          {String sid = 'live-stored-1'}) =>
-      pushed.add(GatewayEvent(type: type, sessionId: sid, payload: data));
+      {String sid = 'live-stored-1'}) {
+    if (type == 'message.complete') {
+      // The turn ended: the gateway now persists the accepted steers as user
+      // history rows, which the post-turn refresh replays.
+      final pending = _acceptedSteers.remove(activeStored) ?? const <String>[];
+      final rows = _rowsFor(activeStored);
+      for (final text in pending) {
+        rows.add({
+          'role': 'user',
+          'content': text,
+          'display_kind': 'steer',
+          'row_id': rows.length + 1,
+          'timestamp': 2.0,
+        });
+      }
+    }
+    pushed.add(GatewayEvent(type: type, sessionId: sid, payload: data));
+  }
 
   int countOf(String method) => calls.where((c) => c.$1 == method).length;
 
@@ -226,7 +256,7 @@ void main() {
       await tester.pump();
       // The ACK has not landed: nothing may claim the steer is in the turn.
       expect(find.text('focus on the parser'), findsNothing);
-      expect(find.byType(PendingSteerStrip), findsNothing);
+      expect(find.text('Steering the running turn'), findsNothing);
 
       gate.complete({
         'status': 'queued',
@@ -283,7 +313,7 @@ void main() {
       await tester.pump();
       expect(store.pendingSteers, isEmpty,
           reason: 'the turn ended: the steer is no longer pending');
-      expect(find.byType(PendingSteerStrip), findsNothing);
+      expect(find.text('Steering the running turn'), findsNothing);
 
       // The gateway fires sessions.changed when the steer lands in the DB; the
       // debounced history pull then replays it as the one transcript row.
@@ -314,7 +344,7 @@ void main() {
       gw.emit('message.complete', {});
       await tester.pump();
       expect(store.pendingSteers, isEmpty);
-      expect(find.byType(PendingSteerStrip), findsNothing);
+      expect(find.text('Steering the running turn'), findsNothing);
     });
 
     testWidgets('(6) a refused steer falls to the queue, never the steer strip',
@@ -326,7 +356,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 60));
       expect(store.pendingSteers, isEmpty);
       expect(store.queuedPrompts.map((q) => q.text), contains('cannot steer'));
-      expect(find.byType(PendingSteerStrip), findsNothing);
+      expect(find.text('Steering the running turn'), findsNothing);
       final queueText = find.text('cannot steer');
       expect(queueText, findsOne);
       expect(tester.getRect(queueText).bottom,
@@ -367,7 +397,8 @@ void main() {
       await open(tester);
       expect(await store.send('no actions here'), isTrue);
       await tester.pump();
-      expect(find.byType(PendingSteerStrip), findsOne);
+      expect(find.text('Steering the running turn'), findsOne,
+          reason: 'the strip is actually showing the accepted steer');
       expect(
           find.descendant(
               of: find.byType(PendingSteerStrip),

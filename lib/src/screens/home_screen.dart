@@ -17,6 +17,7 @@ import '../widgets/context_meter.dart';
 import '../widgets/message_bubble.dart';
 import '../widgets/gateway_prompts.dart';
 import '../widgets/queued_prompt_strip.dart';
+import '../widgets/pending_steer_strip.dart';
 import '../widgets/lost_turn_card.dart';
 import '../widgets/activity_panel.dart';
 import '../widgets/attachment_strip.dart';
@@ -2488,6 +2489,10 @@ class _ComposerState extends State<_Composer> {
               busy: store.discardingLostAdmission,
               onDiscard: () => unawaited(store.discardLostAdmission()),
             ),
+            // Steers the running turn accepted but has not replayed into
+            // history yet. Display-only, above the editable queue: a steer
+            // cannot be withdrawn or edited, so it gets no action controls.
+            PendingSteerStrip(steers: store.pendingSteers),
             QueuedPromptStrip(
               prompts: store.queuedPrompts,
               editingId: store.editingQueuedId,

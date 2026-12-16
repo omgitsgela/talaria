@@ -832,6 +832,32 @@ class QueuedPrompt {
   }
 }
 
+/// A steer the running turn has ACCEPTED but not yet shown in history.
+///
+/// Unlike [QueuedPrompt] this is not editable or droppable and is never
+/// persisted: a canonical `session.steer` / `session.redirect` creates no
+/// admission row and publishes no pending rows, and there is no withdraw verb
+/// (`gateway/session_busy_controls.py`). The only mid-turn evidence is the
+/// control's own ACK, so this is an ACK-driven, display-only record that the
+/// store clears at the turn boundary, when the steer lands in history as a user
+/// row. [generation] is the execution generation the correction was fenced on.
+class PendingSteer {
+  PendingSteer({
+    required this.id,
+    required this.text,
+    required this.sessionId,
+    required this.generation,
+  });
+
+  final String id;
+  final String text;
+
+  /// The conversation it belongs to (the STORED key), so the ownership filter
+  /// hides it while another conversation is on screen.
+  final String sessionId;
+  final int generation;
+}
+
 class ModelOption {
   const ModelOption({
     required this.slug,
