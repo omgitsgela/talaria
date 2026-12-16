@@ -2822,59 +2822,47 @@ class _MarqueeTextState extends State<MarqueeText>
   }
 }
 
-/// Small status dot for a session row, colored like the desktop sidebar:
-///   - `working`     → filled accent, BREATHING (the turn is running)
-///   - `needs-input` → filled amber (a clarify/approval is blocking — the
-///                     only state that demands a response)
-///   - anything else → faint outline (idle / no live turn)
-///
-/// The working state has to move. A row that is merely colored like every
-/// other row cannot answer "is that conversation still doing something?" from
-/// across the room, and a turn can run for minutes with the transcript off
-/// screen. The same pulse the activity panel header uses, so both surfaces say
-/// the same thing the same way.
+/// Conversation status from the live, background and dashboard rosters.
+/// Leave the slot in place when there is no evidence for a dot.
 class _SessionDot extends StatelessWidget {
   const _SessionDot({required this.state});
-  final String state;
+  final String? state;
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    if (state == 'working') {
-      return Semantics(label: 'Working', child: const WorkingPulse());
-    }
-    final Color color;
-    final bool filled;
-    switch (state) {
-      case 'needs-input':
-        color = const Color(0xFFE0A800); // amber
-        filled = true;
-      case 'stalled':
-        // A conversation whose queue is blocked by a turn the gateway lost
-        // across a restart. Amber, like "needs input", because it does — but an
-        // OPEN ring, because nothing is running: rendering this as `working`
-        // (a spinner) is what made the stall look like progress on the phone.
-        color = const Color(0xFFE0A800); // amber
-        filled = false;
-      default:
-        color = cs.outlineVariant;
-        filled = false;
-    }
-    return Semantics(
-      label: switch (state) {
-        'needs-input' => 'Needs input',
-        'stalled' => 'Paused: a turn was lost',
-        _ => 'Idle',
-      },
-      child: Container(
-        width: state == 'idle' ? 7 : 9,
-        height: state == 'idle' ? 7 : 9,
-        decoration: BoxDecoration(
-          shape: BoxShape.circle,
-          color: filled ? color : Colors.transparent,
-          border: filled ? null : Border.all(color: color, width: 1),
-        ),
-      ),
+    final (label, color, filled, diameter) = switch (state) {
+      'working' => ('Working', cs.primary, true, 9.0),
+      'needs-input' => ('Needs input', const Color(0xFFE0A800), true, 9.0),
+      'background' => ('Background work', cs.onSurfaceVariant, false, 9.0),
+      'unread' => ('Unread', const Color(0xFF10B981), true, 9.0),
+      'idle' => ('Idle', cs.outlineVariant, true, 5.0),
+      // The lost-admission ring reports a real paused FIFO, not turn silence.
+      'stalled' =>
+        ('Paused: a turn was lost', const Color(0xFFE0A800), false, 9.0),
+      _ => (null, Colors.transparent, false, 0.0),
+    };
+    return SizedBox.square(
+      dimension: 9,
+      child: label == null
+          ? null
+          : Center(
+              child: Semantics(
+                container: true,
+                label: label,
+                child: state == 'working'
+                    ? const WorkingPulse()
+                    : Container(
+                        width: diameter,
+                        height: diameter,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: filled ? color : Colors.transparent,
+                          border: filled ? null : Border.all(color: color),
+                        ),
+                      ),
+              ),
+            ),
     );
   }
 }
@@ -3161,14 +3149,7 @@ class _SessionsSheetState extends State<SessionsSheet> {
             ),
       title: Row(
         children: [
-          // Per-conversation status dot — accent while a turn is running,
-          // amber when a clarify/approval is blocking (the only "act now"
-          // state), a faint dot when idle. The ACTIVE row uses the store's
-          // live state; other rows use the last gateway-reported status.
-          _SessionDot(
-            state:
-                active ? store.activeSessionState : store.sessionDotState(s.id),
-          ),
+          _SessionDot(state: store.rosterDotState(s)),
           const SizedBox(width: 8),
           Expanded(
             child: Text(s.title.isEmpty ? 'Untitled' : s.title,

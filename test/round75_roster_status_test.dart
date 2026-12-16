@@ -44,13 +44,24 @@ void main() {
   test('background joins runtime aliases and clears on authoritative absence',
       () async {
     Json background = child;
+    Json active = live('idle');
     final gw = RosterGateway(cfg)
       ..answer = (m, _) => switch (m) {
-            'session.active_list' => live('idle'),
+            'session.active_list' => active,
             'subagent.roster' => background,
             _ => {},
           };
     final store = rosterStore(gw, (_) => rosterReply([cold]));
+    await store.loadSessions();
+    expect(store.sessionDotState('cold'), 'background');
+    active = empty;
+    await store.loadSessions();
+    expect(store.sessionDotState('cold'), 'background');
+    background = {
+      'sessions': [
+        {'session_id': 'cold'}
+      ]
+    };
     await store.loadSessions();
     expect(store.sessionDotState('cold'), 'background');
     background = process;

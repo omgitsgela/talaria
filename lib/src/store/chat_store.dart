@@ -689,14 +689,53 @@ class ChatStore extends ChangeNotifier {
   int _lastStatusPollAt = 0;
   String _lastGatewayStatus = '';
 
-  /// Per-session dot state keyed by stored session id (see [SessionDotState]).
+  // The two app-wide feeds are independent: an unsupported or malformed
+  // response is not an authoritative empty snapshot of either kind of work.
+  int _turnRosterSeq = 0;
+  int _backgroundRosterSeq = 0;
   final Map<String, String> _sessionDotStates = {};
-  Map<String, String> get sessionDotStates => Map.unmodifiable(_sessionDotStates);
+  Map<String, String> _rosterRuntimeByStored = {};
+  Set<String> _rosterBackground = {};
 
-  /// Resolve the dot state for a session id, falling back to `idle`.
+  Map<String, String> get sessionDotStates => Map.unmodifiable({
+        ..._sessionDotStates,
+        for (final row in _sessions)
+          if (rosterDotState(row) case final dot?) row.id: dot,
+      });
+
+  /// Legacy callers get idle for a missing dot. The picker reserves the slot
+  /// but draws nothing unless it has evidence for one of the states.
   String sessionDotState(String? storedId) {
     if (storedId == null || storedId.isEmpty) return 'idle';
-    return _sessionDotStates[storedId] ?? 'idle';
+    final index = _sessions.indexWhere((row) => row.id == storedId);
+    final row = index < 0 ? SessionRow(id: storedId) : _sessions[index];
+    return rosterDotState(row) ?? 'idle';
+  }
+
+  String? rosterDotState(SessionRow row) {
+    final id = row.id;
+    final open = id == _activeStoredSessionId || id == _activeSessionId;
+    final keys = {
+      id,
+      if (row.resolvedId case final alias?) alias,
+      if (_rosterRuntimeByStored[id] case final runtime?) runtime,
+      if (open && _activeSessionId != null) _activeSessionId!,
+    };
+    final live = keys.map((key) => _sessionDotStates[key]).toSet();
+    if (live.contains('needs-input') ||
+        (open && (_pendingRequest != null || _pendingValueRequests.isNotEmpty))) {
+      return 'needs-input';
+    }
+    final streamingHint = _streaming && _lastGatewayStatus != 'starting';
+    if (live.contains('working') ||
+        (open && (_pendingShowsLiveTurn || streamingHint))) {
+      return 'working';
+    }
+    if (open && _pausedWithNothingLive) return 'stalled';
+    if (keys.any(_rosterBackground.contains)) return 'background';
+    if (row.unread == true) return 'unread';
+    if (live.contains('idle') || row.unread == false) return 'idle';
+    return null;
   }
 
   /// Dot state of the ACTIVE conversation, resolving live streaming and
@@ -3568,6 +3607,8 @@ class ChatStore extends ChangeNotifier {
       _streaming = false;
     }
     if (s != GwConnectionState.open) {
+      ++_turnRosterSeq;
+      ++_backgroundRosterSeq;
       // A dropped socket detaches the runtime id on the gateway, so the id we
       // were handed is no longer evidence of a live session.
       _verifiedLiveSessionId = null;
@@ -5093,7 +5134,7 @@ class ChatStore extends ChangeNotifier {
           final list = res['sessions'];
           rows.addAll((list is List ? list : const <Map<String, dynamic>>[])
               .whereType<Map<String, dynamic>>()
-              .map(SessionRow.fromJson));
+              .map((row) => SessionRow.fromJson(row, dashboard: false)));
           if (res['scope'] == 'stored') sawStoredScope = true;
           cursor = res['next_cursor'] is String
               ? res['next_cursor'] as String
@@ -5121,7 +5162,7 @@ class ChatStore extends ChangeNotifier {
     final list = res['sessions'];
     final rows = (list is List ? list : const <Map<String, dynamic>>[])
         .whereType<Map<String, dynamic>>()
-        .map(SessionRow.fromJson)
+        .map((row) => SessionRow.fromJson(row, dashboard: false))
         .toList();
     _rosterTruncated = rows.length >= rosterFetchLimit;
     return rows;
@@ -5140,9 +5181,102 @@ class ChatStore extends ChangeNotifier {
   /// answer apply last and silence every later read.
   int _rosterFetchSeq = 0;
 
+  Future<void> _refreshRosterStatus() async {
+    await Future.wait<void>([
+      _readRosterTurns(_activeSessionId).then<void>((_) {}),
+      _readRosterBackground(),
+    ]);
+  }
+
+  // The selected transcript can use the same active-list reply for its
+  // existing repair logic. Only the roster projection uses these tokens.
+  Future<List<dynamic>?> _readRosterTurns(String? current) async {
+    final seq = ++_turnRosterSeq;
+    try {
+      final res = await _client.request('session.active_list', {
+        if (current != null && current.isNotEmpty) 'current_session_id': current,
+      }, 5000);
+      final list = res['sessions'];
+      if (list is! List) return null;
+      if (!_disposed && seq == _turnRosterSeq) _applyRosterTurns(list);
+      return list;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _applyRosterTurns(List<dynamic> list) {
+    final next = <String, String>{};
+    // Keep a known runtime alias for a displayed row after its foreground
+    // turn leaves the live list: its background work can still be running.
+    final aliases = {
+      for (final row in _sessions)
+        if (_rosterRuntimeByStored[row.id] case final runtime?) row.id: runtime,
+    };
+    const rank = {'idle': 0, 'working': 1, 'needs-input': 2};
+    for (final row in list) {
+      if (row is! Map) return;
+      final id = row['session_id'] ?? row['id'];
+      final dot = switch (row['status']) {
+        'waiting' => 'needs-input',
+        'working' => 'working',
+        'starting' || 'idle' => 'idle',
+        _ => null,
+      };
+      if (id is! String || id.isEmpty || dot == null) return;
+      final stored = row['session_key'];
+      if (stored is String && stored.isNotEmpty && stored != id) {
+        aliases[stored] = id;
+        if (rank[dot]! > (rank[next[stored]] ?? -1)) next[stored] = dot;
+      }
+      if (rank[dot]! > (rank[next[id]] ?? -1)) next[id] = dot;
+    }
+    if (mapEquals(next, _sessionDotStates) &&
+        mapEquals(aliases, _rosterRuntimeByStored)) {
+      return;
+    }
+    _rosterRuntimeByStored = aliases;
+    _sessionDotStates
+      ..clear()
+      ..addAll(next);
+    _notify();
+  }
+
+  Future<void> _readRosterBackground() async {
+    final seq = ++_backgroundRosterSeq;
+    try {
+      final res = await _client.request('subagent.roster', const {}, 5000);
+      if (_disposed || seq != _backgroundRosterSeq) return;
+      final list = res['sessions'];
+      if (list is! List) return;
+      final next = <String>{};
+      for (final row in list) {
+        if (row is! Map) return;
+        final id = row['session_id'];
+        final children = row['subagents'];
+        final processes = row['background'];
+        if (id is! String ||
+            id.isEmpty ||
+            children is! int ||
+            children < 0 ||
+            processes is! int ||
+            processes < 0) {
+          return;
+        }
+        if (children > 0 || processes > 0) next.add(id);
+      }
+      if (setEquals(next, _rosterBackground)) return;
+      _rosterBackground = next;
+      _notify();
+    } catch (_) {
+      // Legacy gateways may not serve this feed.
+    }
+  }
+
   Future<void> loadSessions() async {
-    if (_client.state != GwConnectionState.open) return;
+    if (_disposed || _client.state != GwConnectionState.open) return;
     final seq = ++_rosterFetchSeq;
+    final statuses = _refreshRosterStatus();
     try {
       // REST first: /api/sessions?order=recent carries `last_active`, the
       // per-session activity stamp Hermes Desktop's sidebar sorts on. The
@@ -5197,6 +5331,8 @@ class ChatStore extends ChangeNotifier {
       await _refreshPinMode();
     } catch (_) {
       // Roster load is best-effort.
+    } finally {
+      await statuses;
     }
   }
 
@@ -5213,7 +5349,9 @@ class ChatStore extends ChangeNotifier {
           x.lastActiveAt != y.lastActiveAt ||
           x.messageCount != y.messageCount ||
           x.pinned != y.pinned ||
-          x.runtimeRevision != y.runtimeRevision) {
+          x.runtimeRevision != y.runtimeRevision ||
+          x.unread != y.unread ||
+          x.resolvedId != y.resolvedId) {
         return false;
       }
     }
@@ -6049,14 +6187,6 @@ class ChatStore extends ChangeNotifier {
 
   // ── Prompting ──────────────────────────────────────────────────────
 
-  /// Map a gateway `session.active_list` status onto the desktop's dot
-  /// states (see [activeSessionState]).
-  static String _dotStateForStatus(String? status) => switch (status) {
-        'working' || 'starting' => 'working',
-        'waiting' => 'needs-input',
-        _ => 'idle',
-      };
-
   /// Throttle for [reconcileActiveTurnStatus] (gateway polls are cheap, but
   /// several event paths can trigger it in quick succession).
   bool _activeSessionSeenLive = false;
@@ -6103,19 +6233,13 @@ class ChatStore extends ChangeNotifier {
     if (sid == null || sid.isEmpty) return;
     if (_client.state != GwConnectionState.open) return;
     try {
-      final res = await _client.request(
-          'session.active_list', {'current_session_id': sid});
-      if (_disposed || _activeSessionId != sid) return;
-      final list = res['sessions'];
-      if (list is! List) return;
-      final states = <String, String>{};
+      final list = await _readRosterTurns(sid);
+      if (_disposed || _activeSessionId != sid || list == null) return;
       String? activeStatus;
       for (final row in list) {
         if (row is! Map) continue;
         final id = (row['session_id'] ?? row['id'] ?? '').toString();
         final status = (row['status'] ?? '').toString();
-        final dot = _dotStateForStatus(status);
-        if (id.isNotEmpty) states[id] = dot;
         final stored = (row['session_key'] ?? '').toString();
         // Adopt the stored key for the conversation that is actually live on
         // this client. A conversation CREATED here otherwise never has one,
@@ -6127,7 +6251,6 @@ class ChatStore extends ChangeNotifier {
             (row['id'] ?? '').toString() == _activeSessionId) {
           _activeStoredSessionId = stored;
         }
-        if (stored.isNotEmpty && stored != id) states[stored] = dot;
         if (id == sid) activeStatus = status;
       }
       // `session_active_list.py::_status` has no word for a paused FIFO: a turn
@@ -6136,16 +6259,6 @@ class ChatStore extends ChangeNotifier {
       // working pill is the lie this round exists to remove — the host's own
       // admission list outranks the projection.
       final pausedHere = pausedOnLostTurn && !_pendingShowsLiveTurn;
-      if (pausedHere && !_streaming) {
-        // The drawer dot says "working" for `starting` too, so a paused
-        // conversation looks busy there as well. Name the real state.
-        for (final key in [_activeSessionId, _activeStoredSessionId]) {
-          if (key != null && states.containsKey(key)) states[key] = 'stalled';
-        }
-      }
-      _sessionDotStates
-        ..clear()
-        ..addAll(states);
       if (activeStatus != null) {
         _activeSessionSeenLive = true;
         _lastGatewayStatus = activeStatus;
@@ -8601,7 +8714,12 @@ class ChatStore extends ChangeNotifier {
     // is part of that state: a plan from the closed connection would otherwise
     // sit above an empty transcript, watermark included.
     _resetTrackedStatus();
+    ++_rosterFetchSeq;
+    ++_turnRosterSeq;
+    ++_backgroundRosterSeq;
     _sessionDotStates.clear();
+    _rosterRuntimeByStored.clear();
+    _rosterBackground.clear();
     _lastGatewayStatus = '';
     _activeSessionSeenLive = false;
     if (!_disposed) notifyListeners();

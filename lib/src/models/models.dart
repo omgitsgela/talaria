@@ -14,6 +14,8 @@ class SessionRow {
     this.source = '',
     this.pinned,
     this.runtimeRevision,
+    this.unread,
+    this.resolvedId,
   });
 
   final String id;
@@ -25,6 +27,8 @@ class SessionRow {
   final String source;
   final bool? pinned; // null when the source does not report server pins
   final int? runtimeRevision;
+  final bool? unread; // dashboard-only evidence
+  final String? resolvedId; // physical alias from a stored picker row
 
   /// What "most recent" means for this row: the gateway's last-activity
   /// stamp when the source provided one, else creation time. REST
@@ -33,7 +37,8 @@ class SessionRow {
   /// which is exactly the pre-1.4.6 behavior, never a wrong zero-bucket.
   double get effectiveActivity => lastActiveAt > 0 ? lastActiveAt : startedAt;
 
-  factory SessionRow.fromJson(Map<String, dynamic> j) => SessionRow(
+  factory SessionRow.fromJson(Map<String, dynamic> j, {bool dashboard = true}) =>
+      SessionRow(
         id: (j['id'] ?? j['resolved_id'] ?? '') as String,
         title: (j['title'] ?? '') as String,
         preview: (j['preview'] ?? '') as String,
@@ -47,6 +52,9 @@ class SessionRow {
         messageCount: j['message_count'] is int ? j['message_count'] as int : 0,
         source: (j['source'] ?? '') as String,
         pinned: j['pinned'] is bool ? j['pinned'] as bool : null,
+        unread: dashboard && j['unread'] is bool ? j['unread'] as bool : null,
+        resolvedId:
+            j['resolved_id'] is String ? j['resolved_id'] as String : null,
         runtimeRevision: j['runtime_revision'] is int
             ? j['runtime_revision'] as int
             : null,
@@ -67,6 +75,8 @@ class SessionRow {
         source: source,
         pinned: pinned ?? this.pinned,
         runtimeRevision: revision ?? runtimeRevision,
+        unread: unread,
+        resolvedId: resolvedId,
       );
 }
 
