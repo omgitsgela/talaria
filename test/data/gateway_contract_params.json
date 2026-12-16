@@ -413,6 +413,24 @@
    ],
    "legacy": null
   },
+  "session.redirect": {
+   "canonical": [
+    "execution_generation",
+    "profile",
+    "session_id",
+    "text"
+   ],
+   "canonical_required": [
+    "execution_generation",
+    "session_id",
+    "text"
+   ],
+   "legacy": [
+    "profile",
+    "session_id",
+    "text"
+   ]
+  },
   "session.resume": {
    "canonical": [
     "api_key",

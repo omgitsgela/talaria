@@ -28,6 +28,31 @@ class RosterSegment {
   final List<SessionRow> rows;
 }
 
+/// The outcome of a client-side busy correction (`session.steer` /
+/// `session.redirect`), round 73.
+///
+/// [accepted] the gateway took the text into the running turn.
+/// [rejectedUndelivered] the safe receipt (`status:rejected, delivered:false`
+/// at the same generation): nothing was followed, so the caller may re-admit
+/// the SAME text via `prompt.submit`. [refused] the text may already have been
+/// followed (no `delivered` receipt) or the generation could not be fenced.
+/// [unsupported] this gateway serves no correction verb. [ambiguous] the reply
+/// timed out or the connection failed: a control is NEVER replayed after an
+/// ambiguous reply.
+enum _BusyControlKind {
+  accepted,
+  rejectedUndelivered,
+  refused,
+  unsupported,
+  ambiguous,
+}
+
+class _BusyControlResult {
+  const _BusyControlResult(this.kind);
+  final _BusyControlKind kind;
+  bool get accepted => kind == _BusyControlKind.accepted;
+}
+
 /// Owns the live connection to the gateway plus all chat state.
 ///
 /// One store per app; the app connects on launch and the store survives
@@ -2592,6 +2617,45 @@ class ChatStore extends ChangeNotifier {
     }
   }
 
+  /// The session's /busy mode (`interrupt` | `queue` | `steer`), read from the
+  /// gateway. Null means "not known" (unread, or a legacy gateway that does not
+  /// serve `config.get key=busy`): the send path then behaves exactly as it
+  /// always has and issues a bare `prompt.submit`.
+  ///
+  /// On a canonical gateway the mode is applied CLIENT-side (round 73):
+  /// `prompt.submit` always admits mid-turn text to the FIFO with status
+  /// `queued` regardless of the mode, so steer/interrupt must instead go
+  /// through `session.steer` / `session.redirect`. A legacy sidecar still
+  /// applies the mode server-side, so its path is left as a bare submit.
+  String? _busyInputMode;
+
+  /// The /busy mode for UI affordances. An unread or legacy session reads as
+  /// `queue`, the no-client-routing default.
+  String get busyInputMode => _busyInputMode ?? 'queue';
+
+  /// Fresh read of the session's /busy mode. Mirrors [refreshReasoningDisplay]:
+  /// best-effort, and on any failure (including a legacy gateway's
+  /// unknown-method) leaves the mode unknown so the send path stays a bare
+  /// submit. Called on resume/attach and after a `/busy` dispatch.
+  Future<void> refreshBusyInputMode() async {
+    if (_client.state != GwConnectionState.open) return;
+    try {
+      final res = await _client.request('config.get', {
+        'key': 'busy',
+        'session_id': _activeSessionId ?? '',
+      });
+      final value = (res['value'] ?? '').toString();
+      if (value == 'interrupt' || value == 'steer' || value == 'queue') {
+        if (value != _busyInputMode) {
+          _busyInputMode = value;
+          if (!_disposed) _notify();
+        }
+      }
+    } catch (_) {
+      // Best-effort: an unreadable or legacy mode means "behave as today".
+    }
+  }
+
   /// Sticky "this transcript was just (re)opened — scroll to the newest
   /// message" flag consumed by the conversation view.
   ///
@@ -4817,6 +4881,10 @@ class ChatStore extends ChangeNotifier {
       _messages.clear();
       _transcriptEpoch++;
       _resetTrackedStatus();
+      // A fresh attach starts with an unknown /busy mode until the read in the
+      // finally lands; a silent re-resume (stale-runtime recovery) keeps the
+      // mode already learned for this same conversation.
+      if (!silent) _busyInputMode = null;
       // A request card belonging to the OUTGOING session is stale the moment
       // the conversation switches — answering it from the new session would
       // send the reply to the wrong session_id.
@@ -4912,6 +4980,9 @@ class ChatStore extends ChangeNotifier {
         // moves only when the resume succeeds. It also removed the second read
         // every switch was paying for.
         unawaited(_refreshContextUsage());
+        // The /busy mode is per-session and applied client-side on a canonical
+        // gateway; re-read it so a mid-turn send routes by the live mode.
+        unawaited(refreshBusyInputMode());
         // A queue PAIRED to this conversation may have been waiting while it
         // was off screen. If the conversation is idle now, run it; if a turn
         // is running the drain defers to that turn's end as usual.
@@ -5742,11 +5813,13 @@ class ChatStore extends ChangeNotifier {
   /// silently and retry ONCE so a send after a background disconnect lands
   /// instead of failing. A second failure is surfaced.
   /// Send [text] to the active session. When [asQueue] is set, the
-  /// `queued: true` flag is passed so the gateway FORCES queue mode even if
-  /// `display.busy_input_mode` is interrupt or steer: a "run after" message
-  /// (`/queue`) must never become a live correction of a running turn
-  /// (gateway `session_auto_continue._handle_busy_submit`). A plain mid-turn
-  /// send (no flag) keeps the session's busy mode, like the desktop.
+  /// `queued: true` flag is passed so the gateway admits it to the FIFO as a
+  /// "run after" message (`/queue`) that must never become a live correction of
+  /// a running turn. A plain mid-turn send (no flag) is routed by the session's
+  /// /busy mode: on a canonical gateway the mode is applied CLIENT-side (round
+  /// 73) via session.steer / session.redirect, because prompt.submit always
+  /// admits mid-turn text to the FIFO with status queued regardless of the
+  /// mode; a legacy sidecar applies the mode server-side on the bare submit.
   Future<bool> send(String text, {bool asQueue = false}) async {
     // A send made while a queued message is loaded for editing UPDATES that
     // entry instead of starting a turn. This is what "change it before it
@@ -5799,6 +5872,30 @@ class ChatStore extends ChangeNotifier {
     final fileRefs =
         _pendingAttachments.where((r) => r.startsWith('@file:')).join(' ');
     final fullText = fileRefs.isEmpty ? trimmed : '$fileRefs $trimmed'.trim();
+    // Round 73: on a canonical gateway the /busy mode is applied CLIENT-side.
+    // prompt.submit always admits mid-turn text to the FIFO with status queued
+    // regardless of the mode, so steer/interrupt must instead go through the
+    // session.steer / session.redirect correction verbs, fenced by the running
+    // execution generation. A legacy sidecar applies the mode server-side and
+    // keeps the bare submit below. Controls are text-only: any attachment
+    // mid-turn is admitted as a queued prompt instead.
+    final turnWasRunning = _streaming;
+    // One identity per logical send, reused if a safe control refusal re-admits
+    // the same text via prompt.submit (never a second id, never a drop).
+    final submissionId =
+        's${DateTime.now().microsecondsSinceEpoch}-${++_submitSeq}';
+    if (_canonical &&
+        turnWasRunning &&
+        !asQueue &&
+        _busyInputMode != null &&
+        _busyInputMode != 'queue' &&
+        _pendingAttachments.isEmpty) {
+      final routed = await _sendBusyControl(fullText, submissionId);
+      if (routed != null) return routed;
+      // routed == null: the gateway safely refused delivery (rejected +
+      // delivered:false at this generation). Fall through and re-admit the SAME
+      // text via prompt.submit with the SAME submission_id.
+    }
     // Track the optimistic row by IDENTITY: the stale-runtime recovery below
     // rehydrates the transcript (dropping it), and the failure path must be
     // able to remove exactly this row — never a look-alike.
@@ -5842,10 +5939,9 @@ class ChatStore extends ChangeNotifier {
     // A canonical admission REQUIRES an identity: `prompt.submit` refuses a
     // payload with neither `submission_id` nor `input_id` as invalid_params
     // before the turn is admitted (`gateway/session_controls.py::submission`).
-    // One id per logical send, reused by the stale-runtime retry, so a retry
+    // submissionId was minted above (one per logical send) and is reused by the
+    // stale-runtime retry and by a safe control-refusal re-admit, so a retry
     // replays the admission instead of running the same text twice.
-    final submissionId =
-        's${DateTime.now().microsecondsSinceEpoch}-${++_submitSeq}';
     final imageAttachments = <Map<String, dynamic>>[
       for (final ref in snapshot)
         if (!ref.startsWith('@file:') &&
@@ -5887,10 +5983,12 @@ class ChatStore extends ChangeNotifier {
         unawaited(_fg.start(
             title: 'Hermes is working',
             text: 'A turn is running on your gateway.'));
-        // A send made while a turn is already running does NOT error — the
-        // gateway applies busy_input_mode and returns status "queued",
-        // "steered", or "redirected". Reflect which happened so the user
-        // knows the mid-turn send took effect.
+        // A send made while a turn is already running does NOT error: it is
+        // admitted to the FIFO. A canonical prompt.submit always answers
+        // "queued" (the client routes steer/interrupt via the correction verbs
+        // instead, round 73); a legacy sidecar applies the busy mode server-side
+        // and may answer "queued", "steered", or "redirected". Reflect which
+        // happened so the user knows the mid-turn send took effect.
         // (Re-assert `_streaming`: the stale-runtime recovery above runs a
         // session.resume, and a resume resets the turn flags — without this
         // a recovered send would land with no working indicator and no Stop
@@ -6319,58 +6417,128 @@ class ChatStore extends ChangeNotifier {
   /// Alias-expansion depth guard (a misconfigured alias loop must not spin).
   int _aliasDepth = 0;
 
-  /// Inject [text] into the RUNNING turn through the gateway's own steer verb.
+  /// Inject [text] into the RUNNING turn through a busy correction verb.
   ///
-  /// `session.steer` is fenced by the execution generation of the live claim;
-  /// a missing or stale generation is refused before anything is delivered.
-  /// A plain mid-turn `prompt.submit` is NOT a steer: the gateway applies the
-  /// profile's busy mode (default `interrupt`, which falls back to a QUEUE when
-  /// the model cannot redirect), so the text runs after the turn and /steer
-  /// looks like it was queued.
+  /// [verb] is `session.steer` (steer mode) or `session.redirect` (interrupt
+  /// mode). Both are fenced by the execution generation of the live claim; a
+  /// missing or stale generation is refused before anything is delivered, and a
+  /// `stale_generation` refusal triggers ONE silent re-resume then a retry at
+  /// the generation actually running.
   ///
-  /// Returns 'steered', 'rejected' (nothing live could take it) or
-  /// 'unsupported' (this gateway has no steer verb). Never throws.
-  Future<String> _steerRunning(String text) async {
-    if (!_canonical) return 'unsupported';
+  /// This is the CLIENT-side application of the /busy mode (round 73): a
+  /// canonical `prompt.submit` always admits mid-turn text to the FIFO with
+  /// status `queued` regardless of the mode, so steer/interrupt must go through
+  /// these correction verbs instead. A legacy sidecar applies the mode
+  /// server-side and never reaches this path. Never throws.
+  Future<_BusyControlResult> _steerRunning(String text,
+      {String verb = 'session.steer'}) async {
+    if (!_canonical) {
+      return const _BusyControlResult(_BusyControlKind.unsupported);
+    }
     final sid = _activeSessionId;
-    if (sid == null || sid.isEmpty) return 'unsupported';
+    if (sid == null || sid.isEmpty) {
+      return const _BusyControlResult(_BusyControlKind.unsupported);
+    }
     final stored = _activeStoredSessionId ?? sid;
     if (_execGen == null) await resumeSession(stored, silent: true);
 
-    Future<Map<String, dynamic>> attempt(int generation) =>
-        _client.request('session.steer', {
+    // Both verbs are written as literal call sites with literal param maps so
+    // the static contract guard (test/contract_parity_test.dart) can vet each
+    // against the gateway's declared key set. Controls are text-only: exactly
+    // session_id, text, execution_generation.
+    Future<Map<String, dynamic>> attempt(int generation) {
+      if (verb == 'session.redirect') {
+        return _client.request('session.redirect', {
           'session_id': sid,
           'text': text,
           'execution_generation': generation,
         });
-    String outcome(Map<String, dynamic> res) =>
-        (res['status'] ?? '').toString() == 'queued' ? 'steered' : 'rejected';
-    String refused(GatewayError e) {
+      }
+      return _client.request('session.steer', {
+        'session_id': sid,
+        'text': text,
+        'execution_generation': generation,
+      });
+    }
+    _BusyControlResult outcome(Map<String, dynamic> res, int generation) {
+      final status = (res['status'] ?? '').toString();
+      if (status == 'queued' || status == 'redirected') {
+        return const _BusyControlResult(_BusyControlKind.accepted);
+      }
+      // A rejection carrying delivered:false AT THIS generation is the safe
+      // receipt: nothing was followed, so the caller may re-admit the text.
+      if (status == 'rejected' &&
+          res['delivered'] == false &&
+          res['execution_generation'] == generation) {
+        return const _BusyControlResult(_BusyControlKind.rejectedUndelivered);
+      }
+      return const _BusyControlResult(_BusyControlKind.refused);
+    }
+
+    _BusyControlResult refused(GatewayError e) {
       final reason = _refusalReason(e);
       if (reason == 'unknown_method' || reason == 'unsupported_control') {
-        return 'unsupported';
+        return const _BusyControlResult(_BusyControlKind.unsupported);
       }
-      return 'rejected';
+      return const _BusyControlResult(_BusyControlKind.refused);
     }
 
     try {
       final generation = _execGen;
-      if (generation == null) return 'rejected';
-      return outcome(await attempt(generation));
+      if (generation == null) {
+        return const _BusyControlResult(_BusyControlKind.refused);
+      }
+      return outcome(await attempt(generation), generation);
     } on GatewayError catch (e) {
       if (_refusalReason(e) != 'stale_generation') return refused(e);
       // The claim advanced since the last snapshot. Re-read it ONCE, then send
-      // the steer against the generation that is actually running.
+      // the correction against the generation that is actually running.
       await resumeSession(stored, silent: true);
       final generation = _execGen;
-      if (generation == null) return 'rejected';
+      if (generation == null) {
+        return const _BusyControlResult(_BusyControlKind.refused);
+      }
       try {
-        return outcome(await attempt(generation));
+        return outcome(await attempt(generation), generation);
       } on GatewayError catch (e2) {
         return refused(e2);
       }
     } catch (_) {
-      return 'rejected';
+      return const _BusyControlResult(_BusyControlKind.ambiguous);
+    }
+  }
+
+  /// Route a plain mid-turn send through the /busy correction verb (round 73).
+  ///
+  /// Returns true when the text was accepted into the running turn (the
+  /// pending-steer strip shows it) or safely held in the editable queue; false
+  /// when the reply was ambiguous (the caller restores the draft; a control is
+  /// never replayed after an ambiguous reply); and null when the gateway safely
+  /// refused delivery (`rejected` + `delivered:false`): the caller re-admits the
+  /// SAME text via `prompt.submit` with the SAME [submissionId], never dropping
+  /// it. Mirrors the desktop's `submissionCore` control settlement.
+  Future<bool?> _sendBusyControl(String text, String submissionId) async {
+    final verb =
+        _busyInputMode == 'steer' ? 'session.steer' : 'session.redirect';
+    final result = await _steerRunning(text, verb: verb);
+    switch (result.kind) {
+      case _BusyControlKind.accepted:
+        if (verb == 'session.redirect') _statusLine = 'Turn redirected';
+        if (!_disposed) notifyListeners();
+        return true;
+      case _BusyControlKind.rejectedUndelivered:
+        // Safe receipt: re-admit via prompt.submit with the same submission_id.
+        return null;
+      case _BusyControlKind.unsupported:
+      case _BusyControlKind.refused:
+        // Nothing live could take it (or the host has no verb): hold it in the
+        // editable queue for after this turn, never as a second live control.
+        enqueuePrompt(text);
+        return true;
+      case _BusyControlKind.ambiguous:
+        _statusLine = 'Could not send that message';
+        if (!_disposed) notifyListeners();
+        return false;
     }
   }
 
@@ -6415,12 +6583,11 @@ class ChatStore extends ChangeNotifier {
                       ? 'Could not send that message'
                       : statusLine));
         }
-        // A running turn takes a correction through the gateway's steer verb,
-        // never as a queued prompt: the busy path would queue it after the
-        // turn whenever the model cannot redirect, which is what made /steer
-        // look like it was queuing messages.
+        // A running turn takes a correction through the client-side busy verb
+        // (round 73): a canonical prompt.submit always admits mid-turn text to
+        // the FIFO, so /steer must go through session.steer to reach the turn.
         final outcome = await _steerRunning(arg);
-        if (outcome == 'steered') {
+        if (outcome.accepted) {
           return const SlashDispatch(
               type: 'exec', output: 'Steered into the running turn.');
         }
@@ -6429,7 +6596,7 @@ class ChatStore extends ChangeNotifier {
         enqueuePrompt(arg);
         return SlashDispatch(
             type: 'exec',
-            output: outcome == 'unsupported'
+            output: outcome.kind == _BusyControlKind.unsupported
                 ? 'This gateway cannot steer a running turn; queued for after it.'
                 : 'The running turn could not take a steer; queued for after it.');
       case '/queue':
@@ -6535,6 +6702,11 @@ class ChatStore extends ChangeNotifier {
     // immediately without waiting for the next turn to end.
     if (cmd.trimLeft().toLowerCase().startsWith('goal')) {
       unawaited(refreshGoal());
+    }
+    // /busy changes the client-side routing mode; re-read it so the next
+    // mid-turn send routes by the new mode without waiting for a re-attach.
+    if (headTok == '/busy') {
+      unawaited(refreshBusyInputMode());
     }
     return d;
   }

@@ -67,7 +67,7 @@ class BusyGateway extends GatewayClient {
     {'role': 'user', 'content': 'hello', 'row_id': 1, 'timestamp': 1.0},
   ];
 
-  GwConnectionState _state = GwConnectionState.open;
+  final GwConnectionState _state = GwConnectionState.open;
   @override
   GwConnectionState get state => _state;
   @override
@@ -269,8 +269,10 @@ void main() {
   testWidgets('T4 mode-read racing the turn end never controls a dead turn',
       (tester) async {
     final gw = BusyGateway()..busyMode = 'steer';
-    // Hold the busy-mode read in flight across the whole turn.
-    gw.busyGate = Completer<Map<String, dynamic>>();
+    // Hold the busy-mode read in flight across the whole turn. Keep a local
+    // handle: the fake consumes (nulls) gw.busyGate when the read picks it up.
+    final gate = Completer<Map<String, dynamic>>();
+    gw.busyGate = gate;
     final store = await _open(tester, gw);
     expect(gw.countOf('config.get'), greaterThanOrEqualTo(1));
 
@@ -282,7 +284,7 @@ void main() {
 
     // Only now does the mode read land (steer). The send that follows must be
     // a fresh admission, not a correction against the dead generation.
-    gw.busyGate!.complete({'key': 'busy', 'value': 'steer'});
+    gate.complete({'key': 'busy', 'value': 'steer'});
     await tester.pump(const Duration(milliseconds: 60));
 
     expect(await store.send('after the turn'), isTrue);
