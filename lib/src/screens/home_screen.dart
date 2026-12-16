@@ -17,6 +17,7 @@ import '../widgets/context_meter.dart';
 import '../widgets/message_bubble.dart';
 import '../widgets/gateway_prompts.dart';
 import '../widgets/queued_prompt_strip.dart';
+import '../widgets/pending_steer_strip.dart';
 import '../widgets/lost_turn_card.dart';
 import '../widgets/activity_panel.dart';
 import '../widgets/attachment_strip.dart';
@@ -774,9 +775,10 @@ class _HomeScreenState extends State<HomeScreen> {
         await store.createSession();
       }
       // execSlashDispatch ACTS on the directive: /queue, /steer, /retry, /goal
-      // and plain mid-turn sends are submitted (busy-queued by the gateway
-      // when a turn is running); /undo prefills the composer; /alias targets
-      // re-execute. Only display-only results surface a snackbar.
+      // and plain mid-turn sends are routed by the /busy mode (client-side on a
+      // canonical gateway, server-side on a legacy sidecar); /undo prefills the
+      // composer; /alias targets re-execute. Only display-only results surface a
+      // snackbar.
       final d = await store.execSlashDispatch(text);
       final prefill = store.takeComposerPrefill();
       if (prefill != null) {
@@ -794,9 +796,9 @@ class _HomeScreenState extends State<HomeScreen> {
         }
       }
     } else {
-      // Plain text — always sendable, mid-turn included. A running turn
-      // busy-queues it (status "queued"/"steered"/"redirected"), which is how
-      // a mid-turn message influences the current run, like the desktop.
+      // Plain text: always sendable, mid-turn included. The /busy mode decides
+      // how it reaches a running turn (client-side steer/redirect on a canonical
+      // gateway, server-side on a legacy sidecar), like the desktop.
       final sent = await store.send(text);
       if (!sent && mounted && _input.text.isEmpty) {
         // The submit never reached the gateway. The store already removed the
@@ -2487,6 +2489,10 @@ class _ComposerState extends State<_Composer> {
               busy: store.discardingLostAdmission,
               onDiscard: () => unawaited(store.discardLostAdmission()),
             ),
+            // Steers the running turn accepted but has not replayed into
+            // history yet. Display-only, above the editable queue: a steer
+            // cannot be withdrawn or edited, so it gets no action controls.
+            PendingSteerStrip(steers: store.pendingSteers),
             QueuedPromptStrip(
               prompts: store.queuedPrompts,
               editingId: store.editingQueuedId,
@@ -2626,13 +2632,13 @@ class _ComposerState extends State<_Composer> {
                       ),
                     ),
                     const SizedBox(width: 8),
-                    // Send is ALWAYS available while connected — including
-                    // mid-turn. The gateway busy-queues a send made during a
-                    // running turn (prompt.submit → status "queued" /
-                    // "steered"), so typing "focus on X" or `/queue …` while
-                    // Hermes is working influences the current run, exactly
-                    // like the desktop. Stop is a companion control, not a
-                    // replacement for Send.
+                    // Send is ALWAYS available while connected, including
+                    // mid-turn. The /busy mode routes a send made during a
+                    // running turn (client-side session.steer / session.redirect
+                    // on a canonical gateway, server-side on a legacy sidecar),
+                    // so typing "focus on X" or `/queue …` while Hermes is
+                    // working influences the current run, like the desktop. Stop
+                    // is a companion control, not a replacement for Send.
                     IconButton.filledTonal(
                       onPressed: widget.canSend &&
                               (widget.dirty ||
