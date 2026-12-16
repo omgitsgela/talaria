@@ -463,8 +463,10 @@ class OAuthFlowRunner {
       // credential is dead. The old code let this crash out of resolveToken
       // so an unreachable refresh endpoint prevented the interactive
       // fallback. Treat it like "refresh did not produce tokens" and let the
-      // caller fall through to a browser sign-in.
-      throw const OAuthException(
+      // caller fall through to a browser sign-in. The typed transport subtype
+      // lets the pre-dial refresh tell a network switch apart from a dead
+      // credential (round 73).
+      throw const OAuthTransportException(
           'Could not reach the gateway to refresh the session');
     }
     if (res.statusCode == 401) {

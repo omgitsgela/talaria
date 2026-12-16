@@ -66,8 +66,9 @@ class ChatStore extends ChangeNotifier {
     final runner = _oauth;
     if (runner == null) return;
     if (!config.usesOAuth) return;
+    NativeTokenSet? stored;
     try {
-      final stored = await runner.store.load(config.baseUrl);
+      stored = await runner.store.load(config.baseUrl);
       if (stored == null)
         return; // No stored set — bearer may be a static token.
       if (stored.accessToken == config.oauthToken &&
@@ -89,11 +90,31 @@ class ChatStore extends ChangeNotifier {
             headers: config.headers);
         if (refreshed != null && refreshed.accessToken.isNotEmpty) {
           config.oauthToken = refreshed.accessToken;
+          // A fresh token supersedes any earlier transport-dead one.
+          _transportDeadToken = null;
         }
       } finally {
         _statusLine = '';
         if (!_disposed) notifyListeners();
       }
+    } on OAuthTransportException {
+      // The refresh failed at TRANSPORT (a network switch), not because the
+      // credential is dead. If the stored access token is outright expired,
+      // dialing it would present a known-dead token: the gateway bearer path
+      // answers expired-but-refreshable tokens with the same 401
+      // session_expired as a dead session, and the rejection cleanup would
+      // burn the still-valid refresh token. Do NOT fall through to that dial.
+      // Throw a plain (non-auth) error so the connect path backs off and
+      // retries the whole cycle once the network settles.
+      if (stored != null && stored.isExpired) {
+        // Mark the exact token so any imminent session_expired rejection for
+        // it is not treated as vault-fatal while a refresh token survives.
+        _transportDeadToken = stored.accessToken;
+        throw GatewayError(
+            'Could not reach the gateway to refresh the session');
+      }
+      // Not expired outright (merely inside the refresh window): the token may
+      // still work, so let the dial proceed with it.
     } catch (_) {
       // Best-effort: let the dial fail with the stale token rather than crash.
     }
@@ -113,6 +134,12 @@ class ChatStore extends ChangeNotifier {
   /// own connect failure, or the client's parked dial (e.g. a background
   /// reconnect that got rejected).
   GatewayAuthError? _authError;
+
+  /// The exact access token a transport-failed refresh left known-expired
+  /// (round 73). A session_expired rejection for THIS token must not burn a
+  /// vault set that still holds a valid refresh token: the dial should never
+  /// have presented it, and the credential is refreshable, not dead.
+  String? _transportDeadToken;
 
   /// Plain-language explanation of the rejection, from the gateway's own
   /// words (session expired vs. credential not accepted).
@@ -3066,6 +3093,19 @@ class ChatStore extends ChangeNotifier {
     final runner = _oauth;
     if (runner == null) return;
     try {
+      // Belt (round 73): a session_expired rejection for the known-expired
+      // token left by a transport-failed refresh must not burn a vault set
+      // that still holds a valid refresh token. The pre-dial refresh already
+      // refuses to present that token; if a rejection for it arrives anyway
+      // (a parked/background dial), keep the refreshable set and its marker
+      // untouched. Genuine rejections of any other token still invalidate.
+      if (presentedAccessToken.isNotEmpty &&
+          presentedAccessToken == _transportDeadToken) {
+        final current = await runner.store.load(config.baseUrl);
+        if (current != null && current.refreshToken.isNotEmpty) {
+          return;
+        }
+      }
       await runner.store.invalidateRejected(
         config.baseUrl,
         expectedAccessToken: presentedAccessToken,
